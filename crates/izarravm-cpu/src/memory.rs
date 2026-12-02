@@ -1204,6 +1204,53 @@ impl CpuGsw {
         }
     }
 
+    /// The flag state a read-modify-write executor saves before it computes its result.
+    #[inline]
+    pub(super) fn saved_flags(&self) -> (u32, crate::flags::PendingFlags) {
+        (self.registers.eflags, self.pending_flags)
+    }
+
+    #[inline]
+    pub(super) fn restore_flags(&mut self, flags: (u32, crate::flags::PendingFlags)) {
+        self.registers.eflags = flags.0;
+        self.pending_flags = flags.1;
+    }
+
+    /// Write-back of a read-modify-write operand. If the write faults, the flags go back to
+    /// `flags`, the state from before the instruction computed its result. The restarted
+    /// instruction and the EFLAGS image in the fault frame then see the original flags.
+    #[inline]
+    pub(super) fn write_back_u8<B: CpuBus>(
+        &mut self,
+        bus: &mut B,
+        operand: RmOperand,
+        value: u8,
+        flags: (u32, crate::flags::PendingFlags),
+    ) -> ExecResult<()> {
+        let written = self.write_operand_u8(bus, operand, value);
+        if written.is_err() {
+            self.restore_flags(flags);
+        }
+        written
+    }
+
+    /// The word and dword form of `write_back_u8`.
+    #[inline]
+    pub(super) fn write_back_sized<B: CpuBus>(
+        &mut self,
+        bus: &mut B,
+        operand: RmOperand,
+        size: OperandSize,
+        value: u32,
+        flags: (u32, crate::flags::PendingFlags),
+    ) -> ExecResult<()> {
+        let written = self.write_operand_sized(bus, operand, size, value);
+        if written.is_err() {
+            self.restore_flags(flags);
+        }
+        written
+    }
+
     pub(super) fn read_operand_sized<B: CpuBus>(
         &mut self,
         bus: &mut B,
@@ -1731,6 +1778,11 @@ impl CpuGsw {
         value: u32,
         kind: BusAccessKind,
     ) -> ExecResult<()> {
+        // Translate both pages with write intent before any byte is stored. A fault on the
+        // second page must leave the first page unchanged, or a read-modify-write instruction
+        // reads its own partial result when it restarts.
+        self.translate_linear(bus, linear, true)?;
+        self.translate_linear(bus, linear.wrapping_add(width - 1) & !0x0fff, true)?;
         let mut completed = 0u32;
         while completed < width {
             let at = linear.wrapping_add(completed);

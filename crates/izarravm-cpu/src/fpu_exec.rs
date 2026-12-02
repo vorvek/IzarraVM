@@ -771,6 +771,24 @@ impl CpuGsw {
         Ok((u64::from(hi) << 32) | u64::from(lo))
     }
 
+    /// Fault now if any byte of the qword at `mem` cannot be written. `write_qword` stores two
+    /// dwords, so a caller that must not leave a half-stored qword calls this first.
+    pub(super) fn probe_qword_write<B: CpuBus>(
+        &mut self,
+        bus: &mut B,
+        mem: MemoryOperand,
+    ) -> ExecResult<()> {
+        let linear = self.segment_linear_range(mem.segment, mem.offset, 8, true)?;
+        if self.is_paging_enabled() {
+            self.translate_linear(bus, linear, true)?;
+            let last_page = linear.wrapping_add(7) & !0x0fff;
+            if last_page != linear & !0x0fff {
+                self.translate_linear(bus, last_page, true)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn write_qword<B: CpuBus>(
         &mut self,
         bus: &mut B,

@@ -140,18 +140,20 @@ impl CpuGsw {
                 let (modrm, operand) = self.resolve_decoded_modrm_operand(insn);
                 let a = u32::from(self.read_operand_u8(bus, operand)?);
                 let b = u32::from(self.read_gpr8(modrm.reg));
+                let flags = self.saved_flags();
                 let result = self.alu(op, a, b, BusWidth::Byte) as u8;
                 if write_back {
-                    self.write_operand_u8(bus, operand, result)?;
+                    self.write_back_u8(bus, operand, result, flags)?;
                 }
             }
             1 => {
                 let (modrm, operand) = self.resolve_decoded_modrm_operand(insn);
                 let a = self.read_operand_sized(bus, operand, operand_size)?;
                 let b = self.read_gpr_sized(modrm.reg, operand_size);
+                let flags = self.saved_flags();
                 let result = self.alu(op, a, b, operand_size.bus_width());
                 if write_back {
-                    self.write_operand_sized(bus, operand, operand_size, result)?;
+                    self.write_back_sized(bus, operand, operand_size, result, flags)?;
                 }
             }
             2 => {
@@ -818,9 +820,10 @@ impl CpuGsw {
                 // computes flags only (no write-back). The imm8 was fetched + charged by `decode`.
                 let imm = insn.imm;
                 let a = u32::from(self.read_operand_u8(bus, operand)?);
+                let flags = self.saved_flags();
                 let result = self.alu(modrm.reg, a, imm, BusWidth::Byte) as u8;
                 if modrm.reg != 7 {
-                    self.write_operand_u8(bus, operand, result)?;
+                    self.write_back_u8(bus, operand, result, flags)?;
                 }
                 Ok(self.charge(group1_class(modrm.reg, operand)))
             }
@@ -828,9 +831,10 @@ impl CpuGsw {
                 // Group 1 ALU r/m16/32, imm16/32. Full-width immediate from `decode`.
                 let imm = insn.imm;
                 let a = self.read_operand_sized(bus, operand, operand_size)?;
+                let flags = self.saved_flags();
                 let result = self.alu(modrm.reg, a, imm, operand_size.bus_width());
                 if modrm.reg != 7 {
-                    self.write_operand_sized(bus, operand, operand_size, result)?;
+                    self.write_back_sized(bus, operand, operand_size, result, flags)?;
                 }
                 Ok(self.charge(group1_class(modrm.reg, operand)))
             }
@@ -839,9 +843,10 @@ impl CpuGsw {
                 // sign-extended the byte into `insn.imm`.
                 let imm = insn.imm;
                 let a = self.read_operand_sized(bus, operand, operand_size)?;
+                let flags = self.saved_flags();
                 let result = self.alu(modrm.reg, a, imm, operand_size.bus_width());
                 if modrm.reg != 7 {
-                    self.write_operand_sized(bus, operand, operand_size, result)?;
+                    self.write_back_sized(bus, operand, operand_size, result, flags)?;
                 }
                 Ok(self.charge(group1_class(modrm.reg, operand)))
             }
@@ -858,12 +863,14 @@ impl CpuGsw {
                 };
                 if opcode & 1 == 0 {
                     let value = u32::from(self.read_operand_u8(bus, operand)?);
+                    let flags = self.saved_flags();
                     let result = self.shift_rotate(op, value, count, BusWidth::Byte) as u8;
-                    self.write_operand_u8(bus, operand, result)?;
+                    self.write_back_u8(bus, operand, result, flags)?;
                 } else {
                     let value = self.read_operand_sized(bus, operand, operand_size)?;
+                    let flags = self.saved_flags();
                     let result = self.shift_rotate(op, value, count, operand_size.bus_width());
-                    self.write_operand_sized(bus, operand, operand_size, result)?;
+                    self.write_back_sized(bus, operand, operand_size, result, flags)?;
                 }
                 Ok(self.charge(group2_class(opcode)))
             }
@@ -880,8 +887,9 @@ impl CpuGsw {
                     2 => self.write_operand_u8(bus, operand, !(value as u8))?, // NOT: no flags
                     3 => {
                         // NEG: flags like 0 - operand (CF set unless operand is 0).
+                        let flags = self.saved_flags();
                         let result = self.alu_sub(0, value, 0, BusWidth::Byte) as u8;
-                        self.write_operand_u8(bus, operand, result)?;
+                        self.write_back_u8(bus, operand, result, flags)?;
                     }
                     4 => self.mul(value, false, BusWidth::Byte), // MUL
                     5 => self.mul(value, true, BusWidth::Byte),  // IMUL
@@ -908,8 +916,9 @@ impl CpuGsw {
                     }
                     3 => {
                         // NEG: flags like 0 - operand (CF set unless operand is 0).
+                        let flags = self.saved_flags();
                         let result = self.alu_sub(0, value, 0, operand_size.bus_width());
-                        self.write_operand_sized(bus, operand, operand_size, result)?;
+                        self.write_back_sized(bus, operand, operand_size, result, flags)?;
                     }
                     4 => self.mul(value, false, operand_size.bus_width()), // MUL
                     5 => self.mul(value, true, operand_size.bus_width()),  // IMUL
@@ -928,8 +937,9 @@ impl CpuGsw {
                 match modrm.reg {
                     0 | 1 => {
                         let value = u32::from(self.read_operand_u8(bus, operand)?);
+                        let flags = self.saved_flags();
                         let result = self.inc_dec(value, modrm.reg == 1, BusWidth::Byte) as u8;
-                        self.write_operand_u8(bus, operand, result)?;
+                        self.write_back_u8(bus, operand, result, flags)?;
                         // Named because the MEMORY form is an `InterpretOne` call-out row: its
                         // budget bound and this arm must charge the same number.
                         Ok(self.charge(match operand {

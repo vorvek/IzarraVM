@@ -984,7 +984,8 @@ fn paged_cross_page_missing_second_page_faults_at_its_first_byte() {
         })
     ));
     assert_eq!(write_cpu.control.cr2, 0x9000);
-    assert_eq!(write_bus.memory[CROSS_PAGE_FIRST_FRAME + 0x0fff], 0x11);
+    // Both pages are translated before the first store, so the first page is unchanged.
+    assert_eq!(write_bus.memory[CROSS_PAGE_FIRST_FRAME + 0x0fff], 0xaa);
     assert_eq!(
         paging_entry(&write_bus.memory, CROSS_PAGE_PTE8) & 0x60,
         0x60
@@ -1013,7 +1014,7 @@ fn paged_cross_page_second_page_enforces_user_and_wp_permissions() {
         })
     ));
     assert_eq!(user_cpu.control.cr2, 0x9000);
-    assert_eq!(user_bus.memory[CROSS_PAGE_FIRST_FRAME + 0x0fff], 0x11);
+    assert_eq!(user_bus.memory[CROSS_PAGE_FIRST_FRAME + 0x0fff], 0xaa);
     assert_eq!(paging_entry(&user_bus.memory, CROSS_PAGE_PTE8) & 0x60, 0x60);
     assert_eq!(paging_entry(&user_bus.memory, CROSS_PAGE_PTE9) & 0x60, 0);
 
@@ -1035,7 +1036,7 @@ fn paged_cross_page_second_page_enforces_user_and_wp_permissions() {
         })
     ));
     assert_eq!(wp_cpu.control.cr2, 0x9000);
-    assert_eq!(wp_bus.memory[CROSS_PAGE_FIRST_FRAME + 0x0fff], 0x55);
+    assert_eq!(wp_bus.memory[CROSS_PAGE_FIRST_FRAME + 0x0fff], 0x00);
     assert_eq!(paging_entry(&wp_bus.memory, CROSS_PAGE_PTE9) & 0x60, 0);
 
     let mut no_wp_cpu = cross_page_paging_cpu(false, false);
@@ -2584,4 +2585,140 @@ fn cap_screen_matches_the_exact_test_at_the_boundary() {
              at V={boundary})"
         );
     }
+}
+
+/// Flat ring-0 32-bit CPU with paging and CR0.WP on. Pages 0..7 are identity
+/// mapped and writable, except page 4 (linear 0x4000), which is read-only.
+fn read_only_page_cpu(code: &[u8]) -> (CpuGsw, TestBus) {
+    let mut memory = vec![0; 0x8000];
+    memory[..code.len()].copy_from_slice(code);
+    memory[0x1000..0x1004].copy_from_slice(&0x0000_2003u32.to_le_bytes());
+    for page in 0..8u32 {
+        let flags = if page == 4 { 0x1 } else { 0x3 };
+        let entry = (page << 12) | flags;
+        let at = 0x2000 + page as usize * 4;
+        memory[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+    }
+    let mut cpu = CpuGsw::default();
+    cpu.set_mode(GswMode::Gsw586);
+    cpu.control.cr0 |= CR0_PE | CR0_PG | CR0_WP;
+    cpu.control.cr3 = 0x1000;
+    cpu.registers
+        .set_segment(SegmentIndex::Cs, SegmentRegister::flat(0x08, 0x9b));
+    for segment in [SegmentIndex::Ds, SegmentIndex::Ss, SegmentIndex::Es] {
+        cpu.registers
+            .set_segment(segment, SegmentRegister::flat(0x10, 0x93));
+    }
+    cpu.registers.eip = 0;
+    cpu.registers.set_esp(0x7000);
+    (cpu, TestBus::with_memory(memory))
+}
+
+#[test]
+fn cmpxchg_mismatch_keeps_the_accumulator_when_the_write_back_faults() {
+    // CMPXCHG [0x4000], ECX with EAX != [0x4000]. The destination page is
+    // read-only, so the write-back raises #PF. A fault must leave EAX as it
+    // was. If EAX already holds the destination value, the restarted
+    // instruction compares equal and stores ECX: a false successful exchange.
+    let (mut cpu, mut bus) = read_only_page_cpu(&[0x0f, 0xb1, 0x0d, 0x00, 0x40, 0x00, 0x00]);
+    bus.memory[0x4000..0x4004].copy_from_slice(&0x1111_1111u32.to_le_bytes());
+    cpu.registers.set_eax(0x2222_2222);
+    cpu.registers.set_ecx(0x3333_3333);
+
+    let result = cpu.cycle(&mut bus);
+
+    assert_eq!(
+        cpu.control.cr2, 0x4000,
+        "the write-back must fault: {result:?}"
+    );
+    assert_eq!(
+        cpu.registers.eax(),
+        0x2222_2222,
+        "a faulting CMPXCHG must not load the accumulator"
+    );
+}
+
+#[test]
+fn adc_to_memory_keeps_carry_when_the_write_back_faults() {
+    // ADC [0x4000], ECX with CF=0, [0x4000]=0xFFFF_FFFF, ECX=1. The sum is 0
+    // with CF=1. The write faults, so CF must stay 0 for the restart. If CF is
+    // already 1, the restarted instruction stores 1 in place of 0.
+    let (mut cpu, mut bus) = read_only_page_cpu(&[0x11, 0x0d, 0x00, 0x40, 0x00, 0x00]);
+    bus.memory[0x4000..0x4004].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+    cpu.registers.set_ecx(1);
+    cpu.set_flag(FLAG_CF, false);
+
+    let result = cpu.cycle(&mut bus);
+
+    assert_eq!(
+        cpu.control.cr2, 0x4000,
+        "the write-back must fault: {result:?}"
+    );
+    assert!(
+        !cpu.flag(FLAG_CF),
+        "a faulting ADC must not produce a new carry flag"
+    );
+}
+
+#[test]
+fn page_crossing_add_stores_nothing_when_the_second_page_faults() {
+    // ADD [0x3ffe], ECX. The dword spans a writable page and a read-only
+    // page. No byte may reach the first page, or the restart adds twice.
+    let (mut cpu, mut bus) = read_only_page_cpu(&[0x01, 0x0d, 0xfe, 0x3f, 0x00, 0x00]);
+    bus.memory[0x3ffe..0x4002].copy_from_slice(&1u32.to_le_bytes());
+    cpu.registers.set_ecx(0x0001_0001);
+
+    let result = cpu.cycle(&mut bus);
+
+    assert_eq!(
+        cpu.control.cr2, 0x4000,
+        "the second page must fault: {result:?}"
+    );
+    assert_eq!(
+        bus.memory[0x3ffe..0x4002],
+        1u32.to_le_bytes(),
+        "a faulting page-crossing write must store nothing"
+    );
+}
+
+#[test]
+fn cmpxchg8b_mismatch_keeps_edx_eax_when_the_write_back_faults() {
+    // CMPXCHG8B [0x4000] with EDX:EAX != [0x4000] on a read-only page.
+    let (mut cpu, mut bus) = read_only_page_cpu(&[0x0f, 0xc7, 0x0d, 0x00, 0x40, 0x00, 0x00]);
+    bus.memory[0x4000..0x4008].copy_from_slice(&0x1111_1111_2222_2222u64.to_le_bytes());
+    cpu.registers.set_eax(6);
+    cpu.registers.set_edx(5);
+
+    let result = cpu.cycle(&mut bus);
+
+    assert_eq!(
+        cpu.control.cr2, 0x4000,
+        "the write-back must fault: {result:?}"
+    );
+    assert_eq!((cpu.registers.edx(), cpu.registers.eax()), (5, 6));
+}
+
+#[test]
+fn cmpxchg8b_stores_nothing_when_the_high_dword_faults() {
+    // CMPXCHG8B [0x3ffc] with EDX:EAX equal to the destination. The low dword
+    // is on a writable page and the high dword on a read-only page. A stored
+    // low dword makes the restarted compare fail.
+    let (mut cpu, mut bus) = read_only_page_cpu(&[0x0f, 0xc7, 0x0d, 0xfc, 0x3f, 0x00, 0x00]);
+    bus.memory[0x3ffc..0x4004].copy_from_slice(&0x0000_000b_0000_000au64.to_le_bytes());
+    cpu.registers.set_eax(0xa);
+    cpu.registers.set_edx(0xb);
+    cpu.registers.set_ebx(0xd);
+    cpu.registers.set_ecx(0xc);
+
+    let result = cpu.cycle(&mut bus);
+
+    assert_eq!(
+        cpu.control.cr2, 0x4000,
+        "the high dword must fault: {result:?}"
+    );
+    assert_eq!(
+        bus.memory[0x3ffc..0x4000],
+        0xau32.to_le_bytes(),
+        "a faulting CMPXCHG8B must store nothing"
+    );
 }

@@ -171,9 +171,10 @@ impl CpuGsw {
                 let src = self.read_gpr_sized(modrm.reg, operand_size);
                 let count = insn.imm as u8;
                 let dest = self.read_operand_sized(bus, operand, operand_size)?;
+                let flags = self.saved_flags();
                 let result =
                     self.double_shift(insn.opcode == 0x0fa4, dest, src, count, operand_size);
-                self.write_operand_sized(bus, operand, operand_size, result)?;
+                self.write_back_sized(bus, operand, operand_size, result, flags)?;
                 Ok(self.charge(TimingClass::DoubleShift))
             }
             0x0fa5 | 0x0fad => {
@@ -182,9 +183,10 @@ impl CpuGsw {
                 let src = self.read_gpr_sized(modrm.reg, operand_size);
                 let count = (self.registers.ecx() & 0xff) as u8;
                 let dest = self.read_operand_sized(bus, operand, operand_size)?;
+                let flags = self.saved_flags();
                 let result =
                     self.double_shift(insn.opcode == 0x0fa5, dest, src, count, operand_size);
-                self.write_operand_sized(bus, operand, operand_size, result)?;
+                self.write_back_sized(bus, operand, operand_size, result, flags)?;
                 Ok(self.charge(TimingClass::DoubleShift))
             }
             0x0fb0 | 0x0fb1 => {
@@ -204,28 +206,33 @@ impl CpuGsw {
                     None => {
                         let dest = self.read_operand_u8(bus, operand)?;
                         let acc = self.read_gpr8(0);
+                        let flags = self.saved_flags();
                         self.alu_sub(u32::from(acc), u32::from(dest), 0, BusWidth::Byte);
                         if self.flag(FLAG_ZF) {
                             let src = self.read_gpr8(modrm.reg);
-                            self.write_operand_u8(bus, operand, src)?;
+                            self.write_back_u8(bus, operand, src, flags)?;
                         } else {
-                            self.write_gpr8(0, dest);
                             // Re-write the destination with its own value so the bus sees a write
                             // even on the unequal branch, matching the architectural read-modify-
-                            // write of CMPXCHG.
-                            self.write_operand_u8(bus, operand, dest)?;
+                            // write of CMPXCHG. The write comes before the accumulator load: a
+                            // faulting write must leave the accumulator unchanged, or the
+                            // restarted instruction compares equal and stores the source.
+                            self.write_back_u8(bus, operand, dest, flags)?;
+                            self.write_gpr8(0, dest);
                         }
                     }
                     Some(size) => {
                         let dest = self.read_operand_sized(bus, operand, size)?;
                         let acc = self.read_gpr_sized(0, size);
+                        let flags = self.saved_flags();
                         self.alu_sub(acc, dest, 0, size.bus_width());
                         if self.flag(FLAG_ZF) {
                             let src = self.read_gpr_sized(modrm.reg, size);
-                            self.write_operand_sized(bus, operand, size, src)?;
+                            self.write_back_sized(bus, operand, size, src, flags)?;
                         } else {
+                            // Write first, then load the accumulator (see the byte form).
+                            self.write_back_sized(bus, operand, size, dest, flags)?;
                             self.write_gpr_sized(0, size, dest);
-                            self.write_operand_sized(bus, operand, size, dest)?;
                         }
                     }
                 }
@@ -240,15 +247,17 @@ impl CpuGsw {
                 if insn.opcode == 0x0fc0 {
                     let dest = self.read_operand_u8(bus, operand)?;
                     let src = self.read_gpr8(modrm.reg);
+                    let flags = self.saved_flags();
                     let sum =
                         self.alu_add(u32::from(dest), u32::from(src), 0, BusWidth::Byte) as u8;
-                    self.write_operand_u8(bus, operand, sum)?;
+                    self.write_back_u8(bus, operand, sum, flags)?;
                     self.write_gpr8(modrm.reg, dest);
                 } else {
                     let dest = self.read_operand_sized(bus, operand, operand_size)?;
                     let src = self.read_gpr_sized(modrm.reg, operand_size);
+                    let flags = self.saved_flags();
                     let sum = self.alu_add(dest, src, 0, operand_size.bus_width());
-                    self.write_operand_sized(bus, operand, operand_size, sum)?;
+                    self.write_back_sized(bus, operand, operand_size, sum, flags)?;
                     self.write_gpr_sized(modrm.reg, operand_size, dest);
                 }
                 Ok(self.charge(TimingClass::Xadd))
@@ -1012,8 +1021,9 @@ impl CpuGsw {
                 match modrm.reg {
                     0 | 1 => {
                         let value = self.read_operand_sized(bus, operand, operand_size)?;
+                        let flags = self.saved_flags();
                         let result = self.inc_dec(value, modrm.reg == 1, operand_size.bus_width());
-                        self.write_operand_sized(bus, operand, operand_size, result)?;
+                        self.write_back_sized(bus, operand, operand_size, result, flags)?;
                         Ok(self.charge(match operand {
                             RmOperand::Register(_) => TimingClass::Reg,
                             RmOperand::Memory(_) => TimingClass::IncDecRm,
@@ -1367,16 +1377,21 @@ impl CpuGsw {
                     BusAccessKind::DataRead,
                 )?;
                 let (cf, new) = bit_op(op, value, bit);
+                let flags = self.saved_flags();
                 self.set_flag(FLAG_CF, cf);
                 if op != 0 {
-                    self.write_memory_sized(
+                    let written = self.write_memory_sized(
                         bus,
                         mem.segment,
                         offset,
                         operand_size,
                         new,
                         BusAccessKind::DataWrite,
-                    )?;
+                    );
+                    if written.is_err() {
+                        self.restore_flags(flags);
+                    }
+                    written?;
                 }
                 Ok(())
             }
@@ -1640,6 +1655,9 @@ impl CpuGsw {
                         });
                     }
                 };
+                // The store is two dword writes. Check all eight bytes for write first, so a
+                // fault on the high dword cannot leave the low dword stored.
+                self.probe_qword_write(bus, mem)?;
                 let current = self.read_qword(bus, mem)?;
                 if current == self.read_edx_eax() {
                     let source =
@@ -1647,10 +1665,11 @@ impl CpuGsw {
                     self.write_qword(bus, mem, source)?;
                     self.set_flag(FLAG_ZF, true);
                 } else {
-                    self.set_edx_eax(current);
                     // Re-write the destination with its own value so the bus still sees a write on
-                    // the unequal branch, matching the locked read-modify-write.
+                    // the unequal branch, matching the locked read-modify-write. The write comes
+                    // before the EDX:EAX load so a faulting write leaves the registers unchanged.
                     self.write_qword(bus, mem, current)?;
+                    self.set_edx_eax(current);
                     self.set_flag(FLAG_ZF, false);
                 }
                 Ok(self.charge(TimingClass::CmpXchg8b))
