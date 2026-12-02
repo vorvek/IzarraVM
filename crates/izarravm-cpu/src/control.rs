@@ -2692,8 +2692,8 @@ impl CpuGsw {
     /// incidentally rejects it: type 0 is invalid for both instructions.
     ///
     /// `wants_limit` selects the LSL table (only the memory-resident system
-    /// types 1/2/3/9/B have a limit) over the LAR one (every system type
-    /// except 0, 8, 0xA, 0xD).
+    /// types 1/2/3/9/B have a limit) over the LAR one (types 1/2/3/4/5/9/B/C;
+    /// the Intel SDM LAR table marks interrupt and trap gates not valid).
     pub(super) fn descriptor_accessible(
         &self,
         selector: u16,
@@ -2709,7 +2709,10 @@ impl CpuGsw {
             let type_ok = if wants_limit {
                 matches!(descriptor_type, 0x01 | 0x02 | 0x03 | 0x09 | 0x0b)
             } else {
-                !matches!(descriptor_type, 0x00 | 0x08 | 0x0a | 0x0d)
+                !matches!(
+                    descriptor_type,
+                    0x00 | 0x06 | 0x07 | 0x08 | 0x0a | 0x0d | 0x0e | 0x0f
+                )
             };
             if !type_ok {
                 return false;

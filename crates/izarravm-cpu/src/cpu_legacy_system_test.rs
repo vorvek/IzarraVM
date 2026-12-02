@@ -3695,3 +3695,23 @@ fn lgdt_at_offset_fffe_with_a_large_limit_reads_offset_10000() {
     assert_eq!(cpu.gdtr.limit, 0x27);
     assert_eq!(cpu.gdtr.base, 0x0012_3456);
 }
+
+#[test]
+fn lar_rejects_interrupt_and_trap_gates() {
+    // Intel SDM Vol. 2, LAR: system types 6, 7, 0xE and 0xF (interrupt and
+    // trap gates) are not valid. ZF must be clear and the register unchanged.
+    for gate_type in [0x6u32, 0x7, 0xe, 0xf] {
+        let high = (0x80 | gate_type) << 8;
+        let (mut cpu, memory) = protected_cpu(&[0x0f, 0x02, 0xc1], 0x0008_0040, high);
+        cpu.write_reg16(Reg16::Cx, 0x0008);
+        cpu.write_reg16(Reg16::Ax, 0x5a5a);
+        cpu.set_flag(FLAG_ZF, true);
+        let mut bus = TestBus::with_memory(memory);
+        cpu.cycle(&mut bus).unwrap();
+        assert!(
+            !cpu.flag(FLAG_ZF),
+            "LAR must clear ZF for system type {gate_type:#x}"
+        );
+        assert_eq!(cpu.read_reg16(Reg16::Ax), 0x5a5a);
+    }
+}
