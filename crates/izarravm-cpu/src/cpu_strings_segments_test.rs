@@ -4179,16 +4179,10 @@ fn i386_rep_port_admission_bounds_the_element_core_charge() {
 }
 
 const RESTRICTED_REP_OPERAND: u32 = 0x8000;
-/// One TLB array above the operand, so the two pages share a TLB slot at any `TLB_ENTRIES`. The
-/// distance is never less than one page-directory entry, because the TSS has its own page table.
-const RESTRICTED_REP_TSS: u32 = {
-    let pages = if TLB_ENTRIES > 1024 {
-        TLB_ENTRIES
-    } else {
-        1024
-    };
-    RESTRICTED_REP_OPERAND + ((pages as u32) << 12)
-};
+/// The two pages share a TLB slot at any `TLB_ENTRIES`. The TSS has its own page table, so the
+/// distance must be one page-directory entry or more.
+const RESTRICTED_REP_TSS: u32 = Tlb::colliding_page(RESTRICTED_REP_OPERAND >> 12) << 12;
+const _: () = assert!(RESTRICTED_REP_TSS >> 22 != RESTRICTED_REP_OPERAND >> 22);
 
 fn restricted_rep_collision_fixture(is_out: bool) -> (CpuGsw, TestBus) {
     const TSS: u32 = RESTRICTED_REP_TSS;
@@ -4201,7 +4195,7 @@ fn restricted_rep_collision_fixture(is_out: bool) -> (CpuGsw, TestBus) {
         (0x1000 + (TSS >> 22) as usize * 4, 0x3007),
         (0x2000, 0x4007),
         (0x2020, 0x6007),
-        (0x3020, 0x7007),
+        (0x3000 + ((TSS >> 12) & 0x3ff) as usize * 4, 0x7007),
     ] {
         memory[address..address + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -4281,7 +4275,8 @@ fn restricted_rep_admission_reserves_every_permission_operand_collision() {
                     .cycles()
                     .iter()
                     .filter(|cycle| {
-                        cycle.kind == BusAccessKind::PageWalkRead && cycle.address == 0x3020
+                        cycle.kind == BusAccessKind::PageWalkRead
+                            && cycle.address == 0x3000 + ((RESTRICTED_REP_TSS >> 12) & 0x3ff) * 4
                     })
                     .count();
                 assert_eq!(

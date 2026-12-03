@@ -508,7 +508,10 @@ mod cr3_census {
 
     /// This linear page shares the TLB array slot of page 3, at any `TLB_ENTRIES`. Directory B
     /// reaches it through `ALIAS_TABLE`, which `collide_plant` fills for physical page 3.
-    pub(super) const COLLIDING_LINEAR: u32 = ALIAS_LIN + TLB_DATA;
+    pub(super) const COLLIDING_LINEAR: u32 =
+        crate::paging::Tlb::colliding_page(TLB_DATA >> 12) << 12;
+    // The colliding page must be in the directory entry that `ALIAS_TABLE` serves.
+    const _: () = assert!(COLLIDING_LINEAR >> 22 == ALIAS_LIN >> 22);
     // A literal distance here stops colliding when the TLB is resized, and most rows below then
     // pass with no collision.
     const _: () = assert!(
@@ -523,7 +526,7 @@ mod cr3_census {
     pub(super) fn collide_plant(bus: &mut TestBus) {
         bus.memory[DIR_B as usize..DIR_B as usize + 4]
             .copy_from_slice(&0x0000_9023u32.to_le_bytes());
-        let at = ALIAS_TABLE as usize + ((TLB_DATA >> 12) as usize) * 4;
+        let at = ALIAS_TABLE as usize + ((COLLIDING_LINEAR >> 12) as usize & 0x3ff) * 4;
         bus.memory[at..at + 4].copy_from_slice(&(TLB_DATA | ACCESSED_RW).to_le_bytes());
     }
 

@@ -538,7 +538,8 @@ fn every_tlb_entry_field_has_one_declared_span() {
     cpu.tlb.insert(PAGE, 0x1234_5000, false, false, false);
     let slot = Tlb::slot(PAGE);
     assert_only_execution_span_changes(&cpu, 54..58, move |changed| {
-        changed.tlb.live_array_mut()[slot].tag += TLB_ENTRIES as u32;
+        let entry = &mut changed.tlb.live_array_mut()[slot];
+        entry.tag = Tlb::colliding_page(entry.tag);
     });
     assert_only_execution_span_changes(&cpu, 58..62, move |changed| {
         changed.tlb.live_array_mut()[slot].phys ^= 0x1000;
@@ -627,7 +628,7 @@ fn logical_tlb_projection_observes_replacement_invalidation_and_entry_bits() {
     let mut changed = baseline.clone();
     changed
         .tlb
-        .insert(PAGE + TLB_ENTRIES as u32, 0x69000, false, false, false);
+        .insert(Tlb::colliding_page(PAGE), 0x69000, false, false, false);
     assert_ne!(execution_payload(&changed).unwrap(), expected);
     changed = baseline.clone();
     changed.tlb.invalidate(PAGE);

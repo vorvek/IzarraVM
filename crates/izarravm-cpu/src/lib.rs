@@ -116,7 +116,7 @@ pub(crate) use paging::{
 /// Public because fixtures in other crates have to build a TLB collision, and a hardcoded stride
 /// silently stops colliding the moment this constant moves, leaving a test that passes while
 /// proving nothing. Derive the stride from this, never from a literal.
-pub use paging::TLB_ENTRIES;
+pub use paging::{TLB_ENTRIES, tlb_colliding_page};
 
 /// Gate for the opt-in `#UD` diagnostic trace (T1.5: making a reflected #UD
 /// observable, see `CpuGsw::trace_ud_if_enabled`). Mirrors

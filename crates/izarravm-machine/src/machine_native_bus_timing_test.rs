@@ -6,7 +6,7 @@ use izarravm_cpu::CpuCycleOutcome;
 // Both uses sit inside `#[cfg(feature = "jit")]` items, so the import has to be gated too or a
 // no-default-features build of the test targets trips unused_imports.
 #[cfg(feature = "jit")]
-use izarravm_cpu::TLB_ENTRIES;
+use izarravm_cpu::{TLB_ENTRIES, tlb_colliding_page};
 
 #[cfg(feature = "jit")]
 fn poll_skip_test_machine(enabled: bool, tracing: TracingMode, mode: GswMode, mask: u8) -> Machine {
@@ -1749,7 +1749,7 @@ fn paged_fast_map_tlb_collision_keeps_interpreter_and_native_timing_equal() {
     const MEASURE_CODE_LINEAR: u32 = 0x000f_5000;
     const MEASURE_CODE_PHYSICAL: u32 = 0x8000;
     const LINEAR_A: u32 = 0x3000;
-    const LINEAR_B: u32 = LINEAR_A + TLB_ENTRIES as u32 * 0x1000;
+    const LINEAR_B: u32 = tlb_colliding_page(LINEAR_A >> 12) << 12;
     const FRAME_A: u32 = 0x6000;
     const FRAME_B: u32 = 0x7000;
     const VALUE_A: u32 = 0x1020_3040;
@@ -1758,19 +1758,10 @@ fn paged_fast_map_tlb_collision_keeps_interpreter_and_native_timing_equal() {
     const PTE_A: u32 = PAGE_TABLE + ((LINEAR_A >> 12) & 0x3ff) * 4;
     const PTE_B: u32 = PAGE_TABLE_B + ((LINEAR_B >> 12) & 0x3ff) * 4;
 
-    // A COUPLING check between the stride and the slot function, not an independent one: while
-    // LINEAR_B is defined as one TLB_ENTRIES stride above LINEAR_A it cannot fail. That is still
-    // worth having, because the previous form compared `(LINEAR >> 12) & 63` against a stride
-    // hardcoded to 64, so both sides were literals from the same wrong assumption; they agreed
-    // with each other while agreeing with nothing, and kept passing after the pages had stopped
-    // colliding. Tying both sides to TLB_ENTRIES makes a reintroduced literal fail here, at the
-    // cause, instead of downstream on an empty page-walk list. The real teeth are PTE_A != PTE_B
-    // and the per-PTE walk assertions below.
+    // LINEAR_B comes from the slot function of the CPU crate, so a hardcoded stride cannot stop
+    // colliding without a failure here. The real teeth are PTE_A != PTE_B and the per-PTE walk
+    // assertions below.
     assert_ne!(LINEAR_A, LINEAR_B);
-    assert_eq!(
-        (LINEAR_A >> 12) as usize % TLB_ENTRIES,
-        (LINEAR_B >> 12) as usize % TLB_ENTRIES
-    );
     assert_ne!(PTE_A, PTE_B);
 
     let mut warm_program = vec![0xa1];
@@ -2324,11 +2315,11 @@ fn paged_memory_poll_machine(identity_alias_value: u32, mapped_frame_value: u32)
         };
         machine.write_physical_u32(PAGED_PT + page * 4, pte);
     }
-    // The TLB-eviction alias: linear page 5 + TLB_ENTRIES shares TLB slot 5. Derived from the live
-    // entry count, because a hardcoded stride stops evicting (and this test stops testing anything)
-    // the moment the TLB is resized. Once the stride reaches 1024 pages the alias sits one
-    // page-directory entry higher and needs its own page table.
-    let alias_page = 5 + TLB_ENTRIES as u32;
+    // The TLB-eviction alias shares the TLB slot of linear page 5. Derived from the slot function,
+    // because a hardcoded stride stops evicting (and this test stops testing anything) the moment
+    // the TLB is resized. Once the stride reaches 1024 pages the alias sits one page-directory
+    // entry higher and needs its own page table.
+    let alias_page = tlb_colliding_page(5);
     let alias_dir = alias_page >> 10;
     let alias_table = if alias_dir == 0 {
         PAGED_PT
@@ -2656,9 +2647,9 @@ fn a_native_loop_on_two_pages_1024_pages_apart_does_not_leave_native_code() {
     // A native run ends at its instruction budget, so the loop takes a few entries, not one.
     assert!(entries <= 16, "the loop stays in native code: {entries}");
 
-    // The control proves that this test can see a slot conflict: at a distance of one TLB array
-    // the two pages share a slot, and each iteration walks.
-    let (walks, exits, _, checksum) = alternating_page_loop(TLB_ENTRIES as u32, ITERATIONS);
+    // The control proves that this test can see a slot conflict: page B has the slot of page A
+    // (linear page 3), and each iteration walks.
+    let (walks, exits, _, checksum) = alternating_page_loop(tlb_colliding_page(3) - 3, ITERATIONS);
     assert_eq!(checksum, CHECKSUM);
     assert!(walks >= u64::from(ITERATIONS), "control walks: {walks}");
     assert!(exits >= u64::from(ITERATIONS) / 2, "control exits: {exits}");

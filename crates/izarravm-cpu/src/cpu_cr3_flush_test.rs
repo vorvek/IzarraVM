@@ -40,9 +40,10 @@ const KEEP_B: u32 = 0x0700;
 /// Directory B maps this linear address to physical page 0 through `ALIAS_TABLE`, so page 0 is
 /// reachable through two linear pages (0 and `ALIAS_LIN >> 12`) once A and B both decode it.
 ///
-/// The distance is one TLB array, so `ALIAS_LIN + x` has the TLB slot of `x`. The TLB collision
-/// rows in `cpu_cr3_data_flush_test.rs` depend on that. The distance is never less than one
-/// page-directory entry, because the alias needs its own page table.
+/// The distance is one TLB array, so the page that collides with a low page is in the directory
+/// entry of `ALIAS_LIN`. The TLB collision rows in `cpu_cr3_data_flush_test.rs` depend on that.
+/// The distance is never less than one page-directory entry, because the alias needs its own
+/// page table.
 const ALIAS_LIN: u32 = {
     let pages = if crate::paging::TLB_ENTRIES > 1024 {
         crate::paging::TLB_ENTRIES

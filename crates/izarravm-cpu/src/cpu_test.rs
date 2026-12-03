@@ -700,12 +700,12 @@ fn physical_page_cache_hits_fill_every_paging_alias() {
 #[test]
 fn active_fast_map_tracks_tlb_collision_and_rewalks_canonically() {
     const LINEAR_A: u32 = 0x0000_3000;
-    const LINEAR_B: u32 = LINEAR_A + TLB_ENTRIES as u32 * 0x1000;
+    const LINEAR_B: u32 = Tlb::colliding_page(LINEAR_A >> 12) << 12;
     const FRAME_A: u32 = 0x0000_5000;
     const FRAME_B: u32 = 0x0000_6000;
 
-    // A COUPLING check, not an independent one: while LINEAR_B is defined as one TLB_ENTRIES
-    // stride above LINEAR_A this cannot fail, because slot() masks with TLB_ENTRIES - 1. It earns
+    // A COUPLING check, not an independent one: while LINEAR_B comes from colliding_page() this
+    // cannot fail. It earns
     // its place by failing the moment the stride and the slot function stop agreeing, which is the
     // exact regression this fixture suffered before: a stride hardcoded to 64 stopped colliding
     // and the test then failed far downstream on a consequence instead of here on the cause.
