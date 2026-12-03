@@ -4178,18 +4178,24 @@ fn i386_rep_port_admission_bounds_the_element_core_charge() {
     }
 }
 
+const RESTRICTED_REP_OPERAND: u32 = 0x8000;
+/// The two pages share a TLB slot at any `TLB_ENTRIES`. The TSS has its own page table, so the
+/// distance must be one page-directory entry or more.
+const RESTRICTED_REP_TSS: u32 = Tlb::colliding_page(RESTRICTED_REP_OPERAND >> 12) << 12;
+const _: () = assert!(RESTRICTED_REP_TSS >> 22 != RESTRICTED_REP_OPERAND >> 22);
+
 fn restricted_rep_collision_fixture(is_out: bool) -> (CpuGsw, TestBus) {
-    const TSS: u32 = 0x408000;
-    const OPERAND: u32 = 0x8000;
+    const TSS: u32 = RESTRICTED_REP_TSS;
+    const OPERAND: u32 = RESTRICTED_REP_OPERAND;
     assert_ne!(TSS >> 12, OPERAND >> 12);
     assert_eq!(Tlb::slot(TSS >> 12), Tlb::slot(OPERAND >> 12));
     let mut memory = vec![0; 0x9000];
     for (address, value) in [
         (0x1000usize, 0x2007u32),
-        (0x1004, 0x3007),
+        (0x1000 + (TSS >> 22) as usize * 4, 0x3007),
         (0x2000, 0x4007),
         (0x2020, 0x6007),
-        (0x3020, 0x7007),
+        (0x3000 + ((TSS >> 12) & 0x3ff) as usize * 4, 0x7007),
     ] {
         memory[address..address + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -4269,14 +4275,15 @@ fn restricted_rep_admission_reserves_every_permission_operand_collision() {
                     .cycles()
                     .iter()
                     .filter(|cycle| {
-                        cycle.kind == BusAccessKind::PageWalkRead && cycle.address == 0x3020
+                        cycle.kind == BusAccessKind::PageWalkRead
+                            && cycle.address == 0x3000 + ((RESTRICTED_REP_TSS >> 12) & 0x3ff) * 4
                     })
                     .count();
                 assert_eq!(
                     walks, expected as usize,
                     "each element rewalks the colliding TSS page"
                 );
-                assert!(cpu.tlb.lookup(0x408).is_none());
+                assert!(cpu.tlb.lookup(RESTRICTED_REP_TSS >> 12).is_none());
                 assert!(cpu.tlb.lookup(8).is_some());
             }
             if expected == 4 {

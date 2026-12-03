@@ -2122,10 +2122,11 @@ impl CpuGsw {
             BusAccessKind::PageWalkWrite,
         )?;
         self.record_write_page(physical);
-        // G2 out of scope: a page-walk A/D-bit store invalidates unconditionally. The old PTE was
-        // already consumed by the walk and the bus write above committed the new bytes, so there
-        // is no old-byte snapshot to compare, and self-modifying page tables are rare enough that
-        // the extra pre-read would not earn its cost.
+        // G2 out of scope: a page-walk A/D-bit store that lands on decoded or compiled bytes
+        // invalidates them unconditionally. The old PTE was already consumed by the walk and the
+        // bus write above committed the new bytes, so there is no old-byte snapshot to compare.
+        // The store does not retire the ring when it lands in a page-table page; see
+        // `note_page_walk_write`.
         self.note_page_walk_write(physical, BusWidth::Dword.bytes());
         Ok(())
     }
@@ -2170,7 +2171,7 @@ impl CpuGsw {
         // A hit NEVER raises the fault itself: it either serves the access or falls
         // through to the walk. A cached entry can only be more restrictive than the
         // live tables (a guest that relaxes a PTE and skips the required flush), and
-        // this core's TLB is 1024 entries against real silicon's 32-64, so such an
+        // this core's TLB is thousands of entries against real silicon's 32-64, so such an
         // entry survives here long after hardware would have evicted it. Deciding the
         // fault from the walk instead costs nothing on the hot path (it runs only when
         // the hit would not have served the access anyway) and keeps the page tables
@@ -2226,9 +2227,8 @@ impl CpuGsw {
         // page on EVERY walk that reaches here, code or data. A code translation served from a
         // TLB entry an earlier data access filled never reaches this function at all, so this is
         // the only site that can see the structure pages behind a decode line before that line
-        // exists. Marked AFTER the accessed-bit write above (not before): marking first would
-        // make that very store retire the ring it just protected, on the FIRST walk of every
-        // page table, self-inflicted, not the guest editing a live mapping.
+        // exists. Marked AFTER the accessed-bit write above. The order mattered when a walker
+        // store retired the ring; it no longer does (`note_page_walk_write`), and it is kept.
         self.mark_translation_page(directory);
 
         // PSE (CR4.PSE / PDE bit 7) is not implemented: this engine always does the two-level
@@ -2277,10 +2277,10 @@ impl CpuGsw {
             pte |= accessed_dirty;
             // D is the live one (advisory 12): a write to a page whose cached entry is not dirty
             // falls through to this walk every time (the TLB fast path's `!write || e.dirty`
-            // test above), so the first write to each clean data page after a retire stores a
-            // PTE and would retire the ring under the gate. A stores settle after one pass over a
-            // working set (the bit persists in guest memory); counted separately so a future
-            // refinement knows which one to build.
+            // test above), so the first write to each clean data page stores a PTE. A stores
+            // settle after one pass over a working set (the bit persists in guest memory).
+            // Neither store retires the ring: see `note_page_walk_write`. Counted separately
+            // because the two recur at different rates.
             if dirty != 0 {
                 self.perf.translation_d_stores += 1;
             } else {
@@ -2288,11 +2288,9 @@ impl CpuGsw {
             }
             self.write_page_walk_entry(bus, table_address, pte)?;
         }
-        // Mark the table page AFTER its own accessed/dirty write above, for the same
-        // self-inflicted-retire reason the directory page's mark moved (finding F11): marking
-        // first would make the PTE's own first accessed-bit store retire the ring it just
-        // protected. Skipped for a PS=1 PDE (advisory 14): `table_address` above is then really a
-        // guest data frame, not page-table structure.
+        // Mark the table page AFTER its own accessed/dirty write above, the same order as the
+        // directory page's mark (finding F11). Skipped for a PS=1 PDE (advisory 14):
+        // `table_address` above is then really a guest data frame, not page-table structure.
         if pde & 0x80 == 0 {
             self.mark_translation_page(pde & 0xffff_f000);
         }

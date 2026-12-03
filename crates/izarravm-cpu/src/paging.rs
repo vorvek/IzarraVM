@@ -32,10 +32,26 @@ use crate::SegmentRegister;
 ///      1024                    421,795     1,298,782      122,581,197         23.31     81.66%
 ///      4096                    184,740     1,062,059      122,216,774         23.39     81.67%
 ///
-/// 1024 is the knee: 4096 buys 0.08 instructions per entry and 0.01 coverage points for four times
-/// the memory. Removing 39.4M of the 40.7M native side exits is worth more than every opcode
-/// lowering merged into this backend so far, which together moved instructions per entry 12.16 to
-/// 17.80.
+/// On that sweep 1024 is the knee: 4096 buys 0.08 instructions per entry and 0.01 coverage points
+/// for four times the memory. Removing 39.4M of the 40.7M native side exits is worth more than
+/// every opcode lowering merged into this backend so far, which together moved instructions per
+/// entry 12.16 to 17.80.
+///
+/// That sweep measured capacity. It did not measure two hot pages that share a slot, and capacity
+/// does not remove those. The Doom/586 timedemo reads a data page at linear 0x4A0000 and writes
+/// the first VGA aperture page at linear 0xA0000 in one inner loop. Pages 0x4A0 and 0x0A0 share
+/// slot 0xA0 at 1024 entries, and pages 0x530 and 0xD30 share slot 0x130. Each access displaced
+/// the other page, unpublished it, and sent the next native access to the interpreter. A Doom
+/// window of 27.1 guest seconds, for each guest second:
+///
+///   entries   unavailable-or-kind exits   direct entries   TLB walks   wall for the window
+///      1024                   0.647 M          1.170 M      0.476 M               10.6 s
+///      4096                   0.191 M          0.720 M      0.000 M                8.1 s
+///
+/// Guest instructions, master ticks, gametics, and realtics were identical. 4096 is the size for
+/// that reason. It does not end slot conflicts: pages 16 MiB apart share a slot. The interpreter
+/// reads the fast map first and the TLB only on a fast-map miss, so the larger arrays add no
+/// cache lines to the hot path.
 ///
 /// NOT free, and not purely microarchitectural. Guest ARCHITECTURAL state is untouched for a
 /// correctly flushing guest: a hit and a walk resolve the same physical address. Two caveats keep
@@ -54,7 +70,13 @@ use crate::SegmentRegister;
 /// live entry, so its maximum grows with this constant. The entries live on the heap, because
 /// `CpuGsw` is inline in `Machine` and a large inline array overflows the main thread's stack in
 /// a debug build.
-pub const TLB_ENTRIES: usize = 1024;
+pub const TLB_ENTRIES: usize = 4096;
+
+/// Another linear page with the TLB slot of `page`. The slot function folds the high page bits,
+/// so a distance of `TLB_ENTRIES` pages is not a conflict. Test fixtures in other crates use this.
+pub const fn tlb_colliding_page(page: u32) -> u32 {
+    page ^ (TLB_ENTRIES as u32 | 1)
+}
 
 /// An empty TLB array on the heap, built without a stack temporary.
 fn empty_tlb_entries() -> Box<[TlbEntry; TLB_ENTRIES * 2]> {
@@ -63,8 +85,8 @@ fn empty_tlb_entries() -> Box<[TlbEntry; TLB_ENTRIES * 2]> {
         .try_into()
         .unwrap_or_else(|_| unreachable!("the length is TLB_ENTRIES * 2"))
 }
-// `Tlb::slot` masks with `TLB_ENTRIES - 1`, and jit/block.rs emits that same mask into native code.
-// Both are silently wrong for a non-power-of-two, and the sweep table above invites tuning this.
+// `Tlb::slot` masks with `TLB_ENTRIES - 1`, which is silently wrong for a non-power-of-two, and
+// the sweep table above invites tuning this. No emitted code reads the TLB.
 const _: () = assert!(TLB_ENTRIES.is_power_of_two());
 pub(crate) const PREFETCH_WINDOW_BYTES: usize = 32;
 pub(crate) const TRACKED_WRITE_PAGES: usize = 8;
@@ -115,8 +137,8 @@ impl TlbEntry {
 /// after editing a page-table entry, and IzarraVM flushes on exactly those events.
 ///
 /// Size caveat on that last sentence. The POLICY matches real x86; the CAPACITY does not. A 386 or
-/// 486 has on the order of 32 entries and a Pentium 64, set-associative, while this models 1024
-/// direct-mapped for the reason in `TLB_ENTRIES` above. A guest that edits a page-table entry and
+/// 486 has on the order of 32 entries and a Pentium 64, set-associative, while this models
+/// `TLB_ENTRIES` direct-mapped for the reason in `TLB_ENTRIES` above. A guest that edits a page-table entry and
 /// omits the required INVLPG is already relying on undefined behaviour, but on real hardware it
 /// often survives because the small TLB evicts the stale entry within a few hundred pages. Here it
 /// may not. If a paged title regresses in a way that looks like stale translations, this is the
@@ -133,8 +155,9 @@ impl TlbEntry {
 /// design T2). `generation` stays the HOT field every `lookup` and
 /// `insert` compares (unchanged from the single-slot form) and is kept in sync with
 /// `generations[live]` by every method below; nothing on the hot path reads `generations` or
-/// `live` directly. Capacity stays shared (1024 entries for both directories together); only
-/// LIVENESS is partitioned, exactly as design section (a) A4 argues.
+/// `live` directly. Without the slot partition, capacity stays shared (one array of
+/// `TLB_ENTRIES` for both directories together) and only LIVENESS is partitioned, exactly as
+/// design section (a) A4 argues.
 pub(crate) struct Tlb {
     /// Two arrays of `TLB_ENTRIES` entries. With the slot partition off, only the first array is
     /// ever used (`base` stays 0). With it on, `base` is `live * TLB_ENTRIES`, so each ring slot
@@ -230,8 +253,19 @@ impl Default for Tlb {
 
 impl Tlb {
     #[inline]
-    pub(crate) fn slot(page: u32) -> usize {
-        (page as usize) & (TLB_ENTRIES - 1)
+    pub(crate) const fn slot(page: u32) -> usize {
+        // The high page bits are folded in, so two pages at the same offset in two regions that
+        // are a multiple of `TLB_ENTRIES` pages apart do not share a slot. Inside one region of
+        // `TLB_ENTRIES` pages the fold is a permutation, so a sequential working set has no new
+        // conflict. Measured on Tyrian Ship Specs at 4096 entries: 22 K unavailable exits and
+        // 45 K walks for each guest second without the fold, about zero with it.
+        ((page ^ (page >> TLB_ENTRIES.trailing_zeros())) as usize) & (TLB_ENTRIES - 1)
+    }
+
+    /// Another page with the slot of `page`. Tests use it to build a slot conflict.
+    #[cfg(test)]
+    pub(crate) const fn colliding_page(page: u32) -> u32 {
+        tlb_colliding_page(page)
     }
 
     #[inline]

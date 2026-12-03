@@ -11,7 +11,7 @@ use izarravm_core::{
 use super::*;
 use crate::{
     AddressSize, DecodeGroup, DecodedInsn, Msrs, OperandSize, PendingFlags, Prefixes, RepBudget,
-    RepResume, TRACKED_WRITE_PAGES,
+    RepResume, TLB_ENTRIES, TRACKED_WRITE_PAGES,
 };
 
 const ARCH_PAYLOAD_LEN: usize = 217;
@@ -479,7 +479,7 @@ fn execution_payload_has_exact_maximum_golden() {
     // because the entry count is a tuning knob (see TLB_ENTRIES): a bare literal has to be
     // re-goldened on every sweep, while reusing the loop's own arithmetic would be a tautology
     // that could not catch a field width changing. Checks out at every size measured: 64 gives
-    // 820, 256 gives 2932, 1024 gives 11380.
+    // 820, 256 gives 2932, 1024 gives 11380, 4096 gives 45172.
     assert_eq!(expected.len(), 54 + TLB_ENTRIES * 11 + 62);
     assert_eq!(execution_payload(&cpu).unwrap(), expected);
 }
@@ -538,7 +538,8 @@ fn every_tlb_entry_field_has_one_declared_span() {
     cpu.tlb.insert(PAGE, 0x1234_5000, false, false, false);
     let slot = Tlb::slot(PAGE);
     assert_only_execution_span_changes(&cpu, 54..58, move |changed| {
-        changed.tlb.live_array_mut()[slot].tag += TLB_ENTRIES as u32;
+        let entry = &mut changed.tlb.live_array_mut()[slot];
+        entry.tag = Tlb::colliding_page(entry.tag);
     });
     assert_only_execution_span_changes(&cpu, 58..62, move |changed| {
         changed.tlb.live_array_mut()[slot].phys ^= 0x1000;
@@ -627,7 +628,7 @@ fn logical_tlb_projection_observes_replacement_invalidation_and_entry_bits() {
     let mut changed = baseline.clone();
     changed
         .tlb
-        .insert(PAGE + TLB_ENTRIES as u32, 0x69000, false, false, false);
+        .insert(Tlb::colliding_page(PAGE), 0x69000, false, false, false);
     assert_ne!(execution_payload(&changed).unwrap(), expected);
     changed = baseline.clone();
     changed.tlb.invalidate(PAGE);

@@ -12,7 +12,7 @@ fn direct_page_cache_entries_remain_compact() {
 fn direct_mapped_tlb_replaces_only_the_colliding_slot() {
     let mut tlb = Tlb::default();
     let first = 3;
-    let collision = first + TLB_ENTRIES as u32;
+    let collision = Tlb::colliding_page(first);
 
     assert!(tlb.insert(first, 0x5000, true, false, true).is_none());
     let first_entry = tlb.lookup(first).unwrap();

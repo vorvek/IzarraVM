@@ -39,7 +39,19 @@ const KEEP_A: u32 = 0x0600;
 const KEEP_B: u32 = 0x0700;
 /// Directory B maps this linear address to physical page 0 through `ALIAS_TABLE`, so page 0 is
 /// reachable through two linear pages (0 and `ALIAS_LIN >> 12`) once A and B both decode it.
-const ALIAS_LIN: u32 = 0x0040_0000;
+///
+/// The distance is one TLB array, so the page that collides with a low page is in the directory
+/// entry of `ALIAS_LIN`. The TLB collision rows in `cpu_cr3_data_flush_test.rs` depend on that.
+/// The distance is never less than one page-directory entry, because the alias needs its own
+/// page table.
+const ALIAS_LIN: u32 = {
+    let pages = if crate::paging::TLB_ENTRIES > 1024 {
+        crate::paging::TLB_ENTRIES
+    } else {
+        1024
+    };
+    (pages as u32) << 12
+};
 const ALIAS_TABLE: u32 = 0xD000;
 /// Present, writable, accessed. A walk through these entries writes nothing back, so a decode
 /// through the alias does not retire the other context's lines.
@@ -239,9 +251,9 @@ fn pte_edit_under_a_live_cr3_forces_a_redecode() {
 /// that disjunct forced off, this row was still green before the fix below.
 ///
 /// Fixed by ORDER: run the throwaway store FIRST, before any decode has run, so its walk's marks
-/// land with nothing live to retire. Decode the witness next (its own walk DOES retire against
-/// the now-marked table page: F11's placement correction doing its job, not a bug; the line is
-/// inserted afterward and `warm_witness`'s own assertion is the proof it survived). Only THEN
+/// land with nothing live to retire. Decode the witness next (its walk stores accessed bits into
+/// the now-marked table page; a walker store does not retire, see
+/// `a_walker_bit_store_into_a_watched_table_keeps_the_ring`). Only THEN
 /// take the store under test, on an ALREADY-WARM translation for linear page 9 (the throwaway
 /// store's own walk set the page's TLB/FastMap entry dirty), so `translation_a_stores` /
 /// `translation_d_stores` not moving across it is this row's own proof that it took no walk and
@@ -276,8 +288,7 @@ fn pte_edit_with_a_tlb_warm_target_still_retires() {
     .expect("the warm-up store must retire");
 
     // NOW decode the witness: AFTER the warm-up, so its walk touches an ALREADY-marked table
-    // page and retires there, and the line inserted afterward is the one the store under test
-    // must kill.
+    // page. The line it inserts is the one the store under test must kill.
     warm_witness(&mut cpu, &mut bus);
 
     // The store under test: page 0's PTE at 0x9000, rewritten to ALT_FRAME | 3. Its own
@@ -327,6 +338,124 @@ fn pte_edit_with_a_tlb_warm_target_still_retires() {
     );
 }
 
+/// A page-walk accessed or dirty bit store into a watched page-table page keeps every cache.
+/// The store changes no frame address and no permission bit, so no translation depends on it.
+///
+/// The witness line is decoded first, so its walk marks the directory page and the table page.
+/// A read of a second page then stores that page's accessed bit into the marked table, and a
+/// write stores its dirty bit. Neither store retires: the witness line and its TLB entry stay
+/// live and `translation_page_writes` does not move. A guest store into the same table page then
+/// retires, which shows the watch itself is intact.
+#[test]
+fn a_walker_bit_store_into_a_watched_table_keeps_the_ring() {
+    const DATA: u32 = 0x3000;
+    let (mut cpu, mut bus) = cr3_fixture();
+    warm_witness(&mut cpu, &mut bus);
+    let d = cpu.registers.cs().default_size_32;
+    let data_pte = (0x9000 + (DATA >> 12) * 4) as usize;
+    let pte =
+        |bus: &TestBus| u32::from_le_bytes(bus.memory[data_pte..data_pte + 4].try_into().unwrap());
+    assert_eq!(
+        pte(&bus) & 0x60,
+        0,
+        "the fixture needs a clean, not accessed page"
+    );
+    assert!(cpu.tlb.lookup(WITNESS >> 12).is_some());
+    let writes_before = cpu.perf_counters().translation_page_writes;
+    let a_before = cpu.perf_counters().translation_a_stores;
+    let d_before = cpu.perf_counters().translation_d_stores;
+
+    cpu.read_memory_u8(&mut bus, SegmentIndex::Ds, DATA, BusAccessKind::DataRead)
+        .expect("the read walks and stores the accessed bit");
+    assert_eq!(cpu.perf_counters().translation_a_stores, a_before + 1);
+    assert_eq!(
+        pte(&bus) & 0x60,
+        0x20,
+        "the accessed bit is in guest memory"
+    );
+    assert!(
+        cpu.decode_cache.line_live(WITNESS, d),
+        "an accessed-bit store must not kill a decode line"
+    );
+
+    cpu.write_memory_u8(
+        &mut bus,
+        SegmentIndex::Ds,
+        DATA,
+        0x11,
+        BusAccessKind::DataWrite,
+    )
+    .expect("the write walks and stores the dirty bit");
+    assert_eq!(cpu.perf_counters().translation_d_stores, d_before + 1);
+    assert_eq!(pte(&bus) & 0x60, 0x60, "the dirty bit is in guest memory");
+    assert!(
+        cpu.decode_cache.line_live(WITNESS, d),
+        "a dirty-bit store must not kill a decode line"
+    );
+    assert!(
+        cpu.tlb.lookup(WITNESS >> 12).is_some(),
+        "the TLB entry of another page must survive both stores"
+    );
+    assert!(
+        cpu.tlb.lookup(DATA >> 12).is_some_and(|entry| entry.dirty),
+        "the walk caches the page as dirty"
+    );
+    assert_eq!(
+        cpu.perf_counters().translation_page_writes,
+        writes_before,
+        "no walker store may count as a page-table edit"
+    );
+
+    // The contrast: a guest store into the same table page retires.
+    let spare_pte = 0x9000 + 14 * 4;
+    cpu.write_memory_sized(
+        &mut bus,
+        SegmentIndex::Ds,
+        spare_pte,
+        OperandSize::Dword,
+        (14 << 12) | 0x203,
+        BusAccessKind::DataWrite,
+    )
+    .expect("the guest PTE store must retire");
+    assert!(
+        !cpu.decode_cache.line_live(WITNESS, d),
+        "a guest store into the table page must still kill the line"
+    );
+    assert!(cpu.perf_counters().translation_page_writes > writes_before);
+}
+
+/// A walker store still obeys the code watch. The entry of page 5 is `0x0000_5003`, and its
+/// first three bytes decode as one instruction (`03 50 00`). With a live decode line over those
+/// bytes, the accessed-bit store of a walk through that entry changes a decoded byte, so the
+/// line dies through the code arm.
+#[test]
+fn a_walker_bit_store_over_decoded_bytes_kills_the_line() {
+    const DATA: u32 = 0x5000;
+    let (mut cpu, mut bus) = cr3_fixture();
+    let d = cpu.registers.cs().default_size_32;
+    let entry = 0x9000 + (DATA >> 12) * 4;
+    assert_eq!(bus.memory[entry as usize], 0x03, "the entry must be clean");
+    cpu.set_eip(entry);
+    cpu.begin_instruction();
+    cpu.fetch_decoded(&mut bus, entry)
+        .expect("the entry bytes decode as an instruction");
+    assert!(cpu.decode_cache.line_live(entry, d));
+    let writes_before = cpu.perf_counters().translation_page_writes;
+
+    cpu.read_memory_u8(&mut bus, SegmentIndex::Ds, DATA, BusAccessKind::DataRead)
+        .expect("the read walks and stores the accessed bit");
+    assert_eq!(bus.memory[entry as usize], 0x23);
+    assert!(
+        !cpu.decode_cache.line_live(entry, d),
+        "a walker store that changes a decoded byte must kill its line"
+    );
+    assert_eq!(
+        cpu.perf_counters().translation_page_writes,
+        writes_before,
+        "the line died through the code arm, not through a page-table retire"
+    );
+}
+
 /// The VCPI server's exact shape: edit A's table while B is selected, then return to A. Option 1
 /// passes every row above and fails this one: editing under a DIFFERENT live directory is
 /// exactly what same-value elision cannot see.
@@ -357,9 +486,9 @@ fn cross_context_pte_edit_is_observed_on_return() {
 }
 
 /// `cr3_fixture` with the accessed and dirty bits of page 0 already set under both directories,
-/// The first store to a clean page writes its PTE, and that write retires every decode line like
-/// a page-table edit. Setting the bits first lets a later store take the SMC path alone. A data
-/// store outside the code bytes does it. A is selected on return.
+/// The first store to a clean page takes a walk that writes the dirty bit of its PTE. Setting the
+/// bits first lets a later store take the SMC path with no walk. A data store outside the code
+/// bytes does it. A is selected on return.
 fn dirty_cr3_fixture() -> (CpuGsw, TestBus) {
     let (mut cpu, mut bus) = cr3_fixture();
     let store = |cpu: &mut CpuGsw, bus: &mut TestBus| {
@@ -635,9 +764,11 @@ fn wipes_tlb_flush_counts_every_cr3_write_ring_hit_or_not() {
 //   the now-marked page: F11's placement doing its job), leaving the STORE UNDER TEST as the
 //   only remaining door: `translation_a_stores`/`translation_d_stores` asserted unchanged across
 //   it proves it takes no walk of its own. Verified by hand: forcing `code_write_watched`'s
-//   `range_hits_translation_page` disjunct to `false` now reddens this row (and only this row;
-//   the other ten still pass through `write_page_walk_entry`'s independent unconditional path,
-//   exactly as the original ledger entry for the un-warmed rows described), reverted after. |
+//   `range_hits_translation_page` disjunct to `false` now reddens this row, reverted after.
+//   (At that time the other rows still passed through the retire of a walker store. A walker
+//   store no longer retires, so re-run this mutation before relying on the count.) |
+// | a walker bit store takes the translation arm again | `a_walker_bit_store_into_a_watched_table_keeps_the_ring`, `pushf_dirty_bit_store_in_the_window_keeps_the_block_native` | by hand |
+// | the call-out window records a walker store into a table page | `pushf_dirty_bit_store_in_the_window_keeps_the_block_native` | by hand |
 // | the narrow kill tests only `self.generation` | `cross_context_smc_store_kills_the_other_context`, `smc_store_over_the_unselected_contexts_line_kills_only_that_line` | by hand |
 // | `put` stops setting `aliased` across contexts | `a_page_decoded_through_two_linear_pages_takes_the_wholesale_arm` | by hand |
 // | mark only on a CODE-producing walk, not every walk | `a_tlb_hit_code_translation_is_still_protected` | by hand |

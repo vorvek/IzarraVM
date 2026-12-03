@@ -3155,6 +3155,51 @@ fn popf_mid_block_keeps_its_native_prefix_and_suffix() {
 ))]
 #[test]
 fn pushf_then_popf_round_trip_natively_in_v86_at_iopl_3() {
+    // Pre-warm the V86 stack page's PTE accessed/dirty bits through the guest write path, before
+    // installing and running the block natively. `v86_world` pages the whole low 0x20000 range
+    // identity, so PUSHF's stack write is otherwise the FIRST write to a still-clean page
+    // (`SS:SP` = 0x0900:0x1000), which forces a walk from inside the call-out. With the warm-up
+    // the call-out takes no walk at all, which is the plain case this row isolates.
+    // `pushf_dirty_bit_store_in_the_window_keeps_the_block_native` is the row without it.
+    let (cpu, _) = run_v86_pushf_popf_block(|cpu, bus| {
+        let translation_page_writes_before = cpu.perf_counters().translation_page_writes;
+        cpu.write_memory_u8(bus, SegmentIndex::Ss, 0x0ffe, 0, BusAccessKind::DataWrite)
+            .expect("stack warm-up write");
+        assert_eq!(
+            cpu.perf_counters().translation_page_writes,
+            translation_page_writes_before,
+            "the warm-up write must not retire the ring"
+        );
+    });
+    assert_eq!(
+        cpu.jit_direct.last_side_exit_reason_for_test(),
+        None,
+        "IOPL 3 must retire the whole block natively, no side exit"
+    );
+    assert_eq!(
+        cpu.registers.eax() & 0xffff,
+        0x1112,
+        "AX must be 0x1111 plus the trailing INC"
+    );
+}
+
+/// The physical address of the PTE of the V86 stack page of `run_v86_pushf_popf_block`
+/// (`SS:SP` = 0x0900:0x1000, so the push lands in linear page 9; the table is at 0x2000).
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+const V86_STACK_PTE: usize = 0x2000 + 9 * 4;
+
+/// Build `mov ax,0x1111; pushf; popf; inc ax; hlt` as one V86 block at IOPL 3, let `prepare`
+/// change the world, and run the block once natively.
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+fn run_v86_pushf_popf_block(prepare: impl FnOnce(&mut CpuGsw, &mut TestBus)) -> (CpuGsw, TestBus) {
     const V86_CODE: &[u8] = &[0xB8, 0x11, 0x11, 0x9C, 0x9D, 0x40, 0xF4];
     const V86_BASE: u32 = 0xA000;
     const MONITOR: &[u8] = &[0xF4];
@@ -3168,37 +3213,6 @@ fn pushf_then_popf_round_trip_natively_in_v86_at_iopl_3() {
         "the fixture needs IOPL 3"
     );
 
-    // Pre-warm the V86 stack page's PTE accessed/dirty bits through the guest write path, before
-    // installing and running the block natively. `v86_world` pages the whole low 0x20000 range
-    // identity, so PUSHF's stack write is otherwise the FIRST write to a still-clean page
-    // (`SS:SP` = 0x0900:0x1000), which forces a fresh walk that stores the PTE's D bit, and
-    // that PTE lives inside the same low-memory table page (0x2000) the CR3 code-cache gate's
-    // write watch already marked as translation structure while decoding V86_BASE. Without the
-    // warm-up, PUSHF's D-bit store legitimately retires the ring from inside the call-out (CR3 code-cache
-    // gate design, advisory 12), which the deferred-write window
-    // then reports as non-empty and `allows_resume`'s R5 correctly refuses: a real, accepted
-    // side exit, just not the one this fixture exists to isolate.
-    let translation_page_writes_before = cpu.perf_counters().translation_page_writes;
-    cpu.write_memory_u8(
-        &mut bus,
-        SegmentIndex::Ss,
-        0x0ffe,
-        0,
-        BusAccessKind::DataWrite,
-    )
-    .expect("stack warm-up write");
-    // N4: the same discipline the fixed `(e)` row
-    // (`pte_edit_with_a_tlb_warm_target_still_retires`) now carries, applied here. This
-    // warm-up exists specifically so PUSHF's LATER stack write does not retire the ring; if the
-    // warm-up itself silently opened `code_write_watched`'s translation-page door (an ordering
-    // mistake, not a guest one), this fixture would stop testing what it claims to and no row
-    // would notice.
-    assert_eq!(
-        cpu.perf_counters().translation_page_writes,
-        translation_page_writes_before,
-        "the warm-up write itself must not retire the ring -- if it does, this fixture is no          longer isolating PUSHF's own D-bit store"
-    );
-
     for offset in [0u32, 3, 4, 5, 6] {
         let linear = V86_BASE + offset;
         cpu.set_eip(offset);
@@ -3206,6 +3220,7 @@ fn pushf_then_popf_round_trip_natively_in_v86_at_iopl_3() {
         cpu.fetch_decoded(&mut bus, linear).expect("fixture decode");
     }
     cpu.set_eip(0);
+    prepare(&mut cpu, &mut bus);
 
     let compilation = jit::direct::compile(&mut cpu, V86_BASE, false)
         .expect("the V86 fixture must compile as a block");
@@ -3235,17 +3250,70 @@ fn pushf_then_popf_round_trip_natively_in_v86_at_iopl_3() {
             .expect("the block must not stop the machine"),
         "the block must run"
     );
+    (cpu, bus)
+}
+
+/// PUSHF's stack write is the first write to a clean page, so the call-out takes a walk that
+/// stores the dirty bit of the stack page's PTE. That PTE is in a table page the write watch
+/// marked while the block's code was decoded. A walker bit store changes no mapping: it is not
+/// a deferred code write, R5 does not refuse the resume, and nothing retires. The block runs to
+/// its end natively.
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+#[test]
+fn pushf_dirty_bit_store_in_the_window_keeps_the_block_native() {
+    let mut writes_before = 0;
+    let mut d_stores_before = 0;
+    let (cpu, bus) = run_v86_pushf_popf_block(|cpu, bus| {
+        assert_eq!(
+            bus.memory[V86_STACK_PTE] & 0x40,
+            0,
+            "the stack page must start clean"
+        );
+        writes_before = cpu.perf_counters().translation_page_writes;
+        d_stores_before = cpu.perf_counters().translation_d_stores;
+    });
+    assert_eq!(
+        cpu.perf_counters().translation_d_stores,
+        d_stores_before + 1,
+        "PUSHF must take the dirty-bit walk inside the call-out"
+    );
+    assert_eq!(bus.memory[V86_STACK_PTE] & 0x60, 0x60);
     assert_eq!(
         cpu.jit_direct.last_side_exit_reason_for_test(),
         None,
-        "IOPL 3 must retire the whole block natively, no side exit"
+        "a walker bit store must not end the native run"
     );
+    assert_eq!(cpu.registers.eax() & 0xffff, 0x1112);
     assert_eq!(
-        cpu.registers.eax() & 0xffff,
-        0x1112,
-        "AX must be 0x1111 plus the trailing INC"
+        cpu.perf_counters().translation_page_writes,
+        writes_before,
+        "a walker bit store must not retire the ring"
     );
-    let _ = key;
+}
+
+/// The negative half. The first byte of the stack page's PTE is marked as a decoded code byte,
+/// so the same dirty-bit store now changes watched code. It is recorded as a deferred code
+/// write, and R5 ends the native run at PUSHF.
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+#[test]
+fn a_walker_bit_store_over_code_bytes_in_the_window_ends_the_native_run() {
+    let (cpu, bus) = run_v86_pushf_popf_block(|cpu, bus| {
+        assert_eq!(bus.memory[V86_STACK_PTE] & 0x40, 0);
+        cpu.decode_cache.mark_code_range(V86_STACK_PTE as u32, 1);
+    });
+    assert_eq!(bus.memory[V86_STACK_PTE] & 0x60, 0x60);
+    assert!(
+        cpu.jit_direct.last_side_exit_reason_for_test().is_some(),
+        "a walker store over watched code must end the native run"
+    );
 }
 
 // ---------------------------------------------------------------------------
