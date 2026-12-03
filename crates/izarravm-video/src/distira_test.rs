@@ -598,7 +598,7 @@ fn a_join_at_every_cause_leaves_the_frame_identical_to_the_synchronous_model() {
     );
 
     // QueueFull: fill the queue with texture-aperture writes past capacity
-    // so a push is forced to drain before it can proceed.
+    // so a push is forced to empty the queue before it can proceed.
     let mut queue_full = Distira::new();
     queue_full.set_frame_size(8, 8);
     queue_triangle(&mut queue_full, 0xff);
@@ -607,11 +607,19 @@ fn a_join_at_every_cause_leaves_the_frame_identical_to_the_synchronous_model() {
     for offset in 0..=RASTER_QUEUE_CAPACITY {
         queue_full.write_texture_u32(offset * 4, 0);
     }
+    // A full queue hands its batch to the pool and does not join it. Depth
+    // one still holds: the flush joined the swap's batch first, under the
+    // cause of the call that forced it.
     assert!(
-        queue_full.in_flight.is_none(),
-        "a full queue must force a join"
+        queue_full.in_flight.is_some(),
+        "a full queue must leave its own batch in flight"
+    );
+    assert_eq!(
+        queue_full.triangle_census.joins_by_cause.queue_full, 1,
+        "the full queue must have joined the swap's batch before its own flush"
     );
     let pixels = read_front(&mut queue_full);
+    assert!(queue_full.in_flight.is_none(), "an LFB read must join");
     assert_eq!(
         pixels, reference,
         "QueueFull join must match the synchronous model"
@@ -662,6 +670,144 @@ fn a_statistics_read_mid_batch_reports_the_joined_epoch() {
         "the statistics read must report the just-joined batch's pixels, \
          not the pre-batch epoch of 0"
     );
+}
+
+/// Queue `count` triangles whose colour depends on their index, so the last
+/// one drawn decides the frame and a batch applied out of order shows.
+fn queue_many_triangles(distira: &mut Distira, first: usize, count: usize) {
+    for index in first..first + count {
+        queue_triangle(distira, 0x10 + (index as u32 % 0xe0));
+    }
+}
+
+fn front_after_swap(distira: &mut Distira) -> Vec<u16> {
+    write_reg(distira, SST_SWAPBUFFER_CMD, 0);
+    write_reg(distira, SST_LFB_MODE, LFB_READ_FRONT);
+    (0..8 * 8).map(|i| distira.read_lfb_u16(i * 2)).collect()
+}
+
+/// A push that finds the queue full hands the batch to the pool and does not
+/// wait for it: nothing at that point reads a result of the batch. The frame
+/// and the pixel statistics equal those of the async-off arm and of the
+/// queue-off arm.
+#[test]
+fn a_full_queue_flushes_without_a_join_and_the_frame_is_identical() {
+    let total = 2 * RASTER_QUEUE_CAPACITY + 10;
+
+    let mut asynchronous = Distira::new();
+    asynchronous.set_frame_size(8, 8);
+    asynchronous.set_async_raster_for_test(true);
+    queue_many_triangles(&mut asynchronous, 0, RASTER_QUEUE_CAPACITY);
+    assert!(asynchronous.in_flight.is_none());
+    assert_eq!(asynchronous.raster_queue_depth(), RASTER_QUEUE_CAPACITY);
+    // The overflow. Nothing is in flight, so the flush has nothing to join.
+    queue_many_triangles(&mut asynchronous, RASTER_QUEUE_CAPACITY, 1);
+    assert!(
+        asynchronous.in_flight.is_some(),
+        "the full queue must be in flight, not joined"
+    );
+    assert_eq!(asynchronous.raster_queue_depth(), 1);
+    assert_eq!(asynchronous.triangle_census.joins_by_cause.queue_full, 0);
+    assert_eq!(
+        asynchronous.triangle_census.queue_drain_causes.queue_full,
+        1
+    );
+    // The second overflow joins the first batch (depth one), then flushes.
+    queue_many_triangles(
+        &mut asynchronous,
+        RASTER_QUEUE_CAPACITY + 1,
+        RASTER_QUEUE_CAPACITY,
+    );
+    assert!(asynchronous.in_flight.is_some());
+    assert_eq!(asynchronous.triangle_census.joins_by_cause.queue_full, 1);
+    assert_eq!(
+        asynchronous.triangle_census.queue_drain_causes.queue_full,
+        2
+    );
+    queue_many_triangles(
+        &mut asynchronous,
+        2 * RASTER_QUEUE_CAPACITY + 1,
+        total - 2 * RASTER_QUEUE_CAPACITY - 1,
+    );
+    let async_pixels_in = read_reg(&mut asynchronous, SST_FBI_PIXELS_IN);
+    assert!(
+        asynchronous.in_flight.is_none(),
+        "a statistics read must join the batch a full queue left in flight"
+    );
+    let async_frame = front_after_swap(&mut asynchronous);
+
+    let mut synchronous = Distira::new();
+    synchronous.set_frame_size(8, 8);
+    synchronous.set_async_raster_for_test(false);
+    queue_many_triangles(&mut synchronous, 0, RASTER_QUEUE_CAPACITY + 1);
+    assert!(
+        synchronous.in_flight.is_none(),
+        "with the async arm off a full queue joins its own batch"
+    );
+    assert_eq!(synchronous.triangle_census.joins_by_cause.queue_full, 1);
+    queue_many_triangles(
+        &mut synchronous,
+        RASTER_QUEUE_CAPACITY + 1,
+        total - RASTER_QUEUE_CAPACITY - 1,
+    );
+    let sync_pixels_in = read_reg(&mut synchronous, SST_FBI_PIXELS_IN);
+    let sync_frame = front_after_swap(&mut synchronous);
+
+    let mut unqueued = Distira::new();
+    unqueued.set_frame_size(8, 8);
+    unqueued.set_raster_queue_enabled(false);
+    queue_many_triangles(&mut unqueued, 0, total);
+    let unqueued_pixels_in = read_reg(&mut unqueued, SST_FBI_PIXELS_IN);
+    let unqueued_frame = front_after_swap(&mut unqueued);
+
+    assert!(unqueued_frame.iter().any(|&pixel| pixel != 0));
+    assert_eq!(async_frame, unqueued_frame, "async on against queue off");
+    assert_eq!(sync_frame, unqueued_frame, "async off against queue off");
+    assert!(unqueued_pixels_in > 0);
+    assert_eq!(async_pixels_in, unqueued_pixels_in);
+    assert_eq!(sync_pixels_in, unqueued_pixels_in);
+}
+
+/// Each door that reads or changes what a batch produces joins the batch a
+/// full queue left in flight.
+#[test]
+fn each_reader_joins_the_batch_a_full_queue_left_in_flight() {
+    fn overflowed() -> Distira {
+        let mut distira = Distira::new();
+        distira.set_frame_size(8, 8);
+        distira.set_async_raster_for_test(true);
+        queue_many_triangles(&mut distira, 0, RASTER_QUEUE_CAPACITY + 1);
+        assert!(distira.in_flight.is_some());
+        assert_eq!(distira.raster_queue_depth(), 1);
+        distira
+    }
+
+    let mut lfb_read = overflowed();
+    write_reg(&mut lfb_read, SST_LFB_MODE, LFB_READ_FRONT);
+    let _ = lfb_read.read_lfb_u16(0);
+    assert!(lfb_read.in_flight.is_none(), "an LFB read");
+    assert_eq!(lfb_read.raster_queue_depth(), 0);
+
+    let mut fastfill = overflowed();
+    write_reg(&mut fastfill, SST_FASTFILL_CMD, 0);
+    assert!(fastfill.in_flight.is_none(), "fastfillCMD");
+    assert_eq!(fastfill.raster_queue_depth(), 0);
+
+    let mut config = overflowed();
+    config.set_raster_lanes(1);
+    assert!(config.in_flight.is_none(), "a config setter");
+
+    let mut scanout = overflowed();
+    let _ = scanout.scanout_argb();
+    assert!(scanout.in_flight.is_none(), "the scanout");
+
+    let mut census = overflowed();
+    let _ = census.census();
+    assert!(census.in_flight.is_none(), "the census");
+
+    // A device dropped with a batch in flight and a queue that is not empty
+    // must not panic or hang.
+    drop(overflowed());
 }
 
 /// S3, the fastfill-after-swap guard: `fastfillCMD` must still join a batch the
