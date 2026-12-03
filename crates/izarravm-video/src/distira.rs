@@ -903,6 +903,11 @@ pub struct Distira {
     /// observe batch-produced state. See `Distira::flush_raster_queue` and
     /// `Distira::join_raster`.
     in_flight: Option<InFlight>,
+    /// Whether a flush may return without its join at the swap and at a
+    /// full queue. Read from `async_raster_enabled` when the device is
+    /// built, and held for each device so that a test can run both arms in
+    /// one process.
+    async_raster: bool,
     /// The instant of the most recent guest `swapbufferCMD` write
     /// (`SST_SWAPBUFFER_CMD`, byte 3, see `write_mmio_u8`) that has not yet
     /// been closed off by a following `drain_raster_queue` call. `None` once
@@ -1325,6 +1330,7 @@ impl Distira {
                 ncc: NccState::default(),
             })),
             in_flight: None,
+            async_raster: async_raster_enabled(),
             last_swap_instant: None,
             swap_to_next_drain_ns: Vec::new(),
         };
@@ -1740,6 +1746,14 @@ impl Distira {
     /// Whether a guest triangle may wait on the queue. Off draws every
     /// triangle at submission, which is the behavior the queue is graded
     /// against.
+    /// Choose the async arm for this device. Tests only: production reads
+    /// `IZARRAVM_DISTIRA_ASYNC` once when the device is built.
+    #[cfg(test)]
+    pub(crate) fn set_async_raster_for_test(&mut self, enabled: bool) {
+        self.drain_raster_queue(DrainCause::Config);
+        self.async_raster = enabled;
+    }
+
     pub fn set_raster_queue_enabled(&mut self, enabled: bool) {
         self.drain_raster_queue(DrainCause::Config);
         self.raster_queue_enabled = enabled;
@@ -1963,11 +1977,11 @@ impl Distira {
         let command = QueuedCommand::Triangle(triangle);
         if defer && self.raster_queue_enabled && triangle_defers(&triangle) {
             if !self.raster_queue.push(command) {
-                // Full. Draw what is waiting, then this one joins an empty
-                // queue, so a triangle is never dropped. The second push
-                // cannot refuse: the drain above leaves the queue at zero and
-                // the capacity is not zero.
-                self.drain_raster_queue(DrainCause::QueueFull);
+                // Full. Hand what is waiting to the raster pool, then this
+                // one goes into an empty queue, so a triangle is never
+                // dropped. The second push cannot refuse: the call below
+                // takes the queue and the capacity is not zero.
+                self.make_room_in_raster_queue();
                 // Not inside the assertion: a release build compiles the
                 // assertion's expression away, and the push has to happen.
                 let queued = self.raster_queue.push(command);
@@ -2223,6 +2237,28 @@ impl Distira {
             rx,
             flushed_at: std::time::Instant::now(),
         });
+    }
+
+    /// A push found the queue full. Empty it so the push can go on.
+    ///
+    /// Neither caller reads a result of the batch: a deferred triangle
+    /// returns 0 and a queued texture write returns nothing. So with the
+    /// async arm on this is a flush with no join of its own, as the swap
+    /// is. `flush_raster_queue` keeps depth one: with a batch in flight it
+    /// joins that batch first, then hands the full queue to the pool. The
+    /// emulation thread then waits only when the queue fills again before
+    /// the earlier batch is done.
+    ///
+    /// The immediate-triangle path does not use this. It returns the pixel
+    /// count of its own triangle, so it must join.
+    ///
+    /// With `IZARRAVM_DISTIRA_ASYNC=0` this is the drain it always was.
+    fn make_room_in_raster_queue(&mut self) {
+        if self.async_raster {
+            self.flush_raster_queue(DrainCause::QueueFull);
+        } else {
+            self.drain_raster_queue(DrainCause::QueueFull);
+        }
     }
 
     /// Flush then join: the old (slice 0b and earlier) `drain_raster_queue`'s
@@ -2761,7 +2797,7 @@ impl Distira {
         } else if !raster_snapshot_covers_register(register)
             || !raster_snapshot_covers_register(voodoo_reg)
         {
-            if register == SST_SWAPBUFFER_CMD && async_raster_enabled() {
+            if register == SST_SWAPBUFFER_CMD && self.async_raster {
                 // Slice 1 of the async-overlap review:
                 // the swap is the one uncovered write
                 // that does NOT join. It flushes whatever is queued to the
@@ -3240,11 +3276,11 @@ impl Distira {
             bytes: value.to_le_bytes(),
         });
         if !self.raster_queue.push(command) {
-            // Full. Draw what is waiting, then this write joins an empty
-            // queue, so it is never dropped. The second push cannot refuse:
-            // the drain above leaves the queue at zero and the capacity is
-            // not zero.
-            self.drain_raster_queue(DrainCause::QueueFull);
+            // Full. Hand what is waiting to the raster pool, then this
+            // write goes into an empty queue, so it is never dropped. The
+            // second push cannot refuse: the call below takes the queue and
+            // the capacity is not zero.
+            self.make_room_in_raster_queue();
             let queued = self.raster_queue.push(command);
             debug_assert!(queued, "a drained queue accepts");
         }
