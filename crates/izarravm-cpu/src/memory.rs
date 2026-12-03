@@ -2170,7 +2170,7 @@ impl CpuGsw {
         // A hit NEVER raises the fault itself: it either serves the access or falls
         // through to the walk. A cached entry can only be more restrictive than the
         // live tables (a guest that relaxes a PTE and skips the required flush), and
-        // this core's TLB is 1024 entries against real silicon's 32-64, so such an
+        // this core's TLB is thousands of entries against real silicon's 32-64, so such an
         // entry survives here long after hardware would have evicted it. Deciding the
         // fault from the walk instead costs nothing on the hot path (it runs only when
         // the hit would not have served the access anyway) and keeps the page tables

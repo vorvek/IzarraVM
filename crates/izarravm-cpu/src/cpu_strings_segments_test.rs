@@ -4178,15 +4178,27 @@ fn i386_rep_port_admission_bounds_the_element_core_charge() {
     }
 }
 
+const RESTRICTED_REP_OPERAND: u32 = 0x8000;
+/// One TLB array above the operand, so the two pages share a TLB slot at any `TLB_ENTRIES`. The
+/// distance is never less than one page-directory entry, because the TSS has its own page table.
+const RESTRICTED_REP_TSS: u32 = {
+    let pages = if TLB_ENTRIES > 1024 {
+        TLB_ENTRIES
+    } else {
+        1024
+    };
+    RESTRICTED_REP_OPERAND + ((pages as u32) << 12)
+};
+
 fn restricted_rep_collision_fixture(is_out: bool) -> (CpuGsw, TestBus) {
-    const TSS: u32 = 0x408000;
-    const OPERAND: u32 = 0x8000;
+    const TSS: u32 = RESTRICTED_REP_TSS;
+    const OPERAND: u32 = RESTRICTED_REP_OPERAND;
     assert_ne!(TSS >> 12, OPERAND >> 12);
     assert_eq!(Tlb::slot(TSS >> 12), Tlb::slot(OPERAND >> 12));
     let mut memory = vec![0; 0x9000];
     for (address, value) in [
         (0x1000usize, 0x2007u32),
-        (0x1004, 0x3007),
+        (0x1000 + (TSS >> 22) as usize * 4, 0x3007),
         (0x2000, 0x4007),
         (0x2020, 0x6007),
         (0x3020, 0x7007),
@@ -4276,7 +4288,7 @@ fn restricted_rep_admission_reserves_every_permission_operand_collision() {
                     walks, expected as usize,
                     "each element rewalks the colliding TSS page"
                 );
-                assert!(cpu.tlb.lookup(0x408).is_none());
+                assert!(cpu.tlb.lookup(RESTRICTED_REP_TSS >> 12).is_none());
                 assert!(cpu.tlb.lookup(8).is_some());
             }
             if expected == 4 {

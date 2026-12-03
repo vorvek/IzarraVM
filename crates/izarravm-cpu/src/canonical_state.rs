@@ -5,8 +5,8 @@ use izarravm_core::{CanonicalFieldWriter, CanonicalStateError};
 use thiserror::Error;
 
 use crate::{
-    CR0_AM, CpuGsw, FLAG_AC, GswMode, PREFETCH_WINDOW_BYTES, SegmentIndex, SegmentRegister,
-    TLB_ENTRIES, Tlb, TlbEntry,
+    CR0_AM, CpuGsw, FLAG_AC, GswMode, PREFETCH_WINDOW_BYTES, SegmentIndex, SegmentRegister, Tlb,
+    TlbEntry,
 };
 
 /// A CPU boundary that cannot be represented by the compare-only execution payload.
@@ -51,13 +51,19 @@ fn write_segment(
     out.write_bool(segment.default_size_32)
 }
 
-fn live_tlb_entries(cpu: &CpuGsw) -> [Option<TlbEntry>; TLB_ENTRIES] {
-    let mut live = [None; TLB_ENTRIES];
-    for (slot, entry) in cpu.tlb.live_array().iter().copied().enumerate() {
-        if entry.generation == cpu.tlb.generation && Tlb::slot(entry.tag) == slot {
-            live[slot] = Some(entry);
-        }
-    }
+/// One element for each TLB slot, on the heap: at 4096 entries the array form is 64 KiB of stack.
+fn live_tlb_entries(cpu: &CpuGsw) -> Vec<Option<TlbEntry>> {
+    let mut live: Vec<Option<TlbEntry>> = cpu
+        .tlb
+        .live_array()
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(slot, entry)| {
+            (entry.generation == cpu.tlb.generation && Tlb::slot(entry.tag) == slot)
+                .then_some(entry)
+        })
+        .collect();
     live.sort_unstable_by_key(|entry| match entry {
         Some(entry) => (false, entry.tag),
         None => (true, 0),

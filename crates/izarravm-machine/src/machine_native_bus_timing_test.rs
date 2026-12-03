@@ -2522,3 +2522,144 @@ fn ram_lookup_does_not_expose_partial_final_pages_as_full_pages() {
         "a final partial page cannot back a full direct-page pointer"
     );
 }
+
+/// Runs a native loop that reads one page and writes another page `distance_pages` above it, and
+/// returns the changes over the measured loop: TLB walks, unavailable-or-kind side exits, native
+/// entries, and the checksum the guest stored.
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+fn alternating_page_loop(distance_pages: u32, iterations: u32) -> (u64, u64, u64, u32) {
+    const PAGE_DIRECTORY: u32 = 0x1000;
+    const PAGE_TABLE: u32 = 0x2000;
+    const PAGE_TABLE_B: u32 = 0x3000;
+    const CODE_LINEAR: u32 = 0x000f_5000;
+    const CODE_PHYSICAL: u32 = 0x8000;
+    const LINEAR_A: u32 = 0x3000;
+    const FRAME_A: u32 = 0x6000;
+    const FRAME_B: u32 = 0x7000;
+    const VALUE_A: u32 = 0x0102_0305;
+    // Present, writable, user, accessed, and dirty: a walk through these entries stores nothing.
+    const MAPPED: u32 = 0x67;
+    let linear_b = LINEAR_A + (distance_pages << 12);
+    assert!(linear_b >> 22 != 0, "page B needs its own page table");
+
+    let mut program = vec![0xa1]; // mov eax,[LINEAR_A]
+    program.extend_from_slice(&LINEAR_A.to_le_bytes());
+    program.extend_from_slice(&[0x01, 0xc3]); // add ebx,eax
+    program.extend_from_slice(&[0x89, 0x1d]); // mov [linear_b],ebx
+    program.extend_from_slice(&linear_b.to_le_bytes());
+    program.extend_from_slice(&[
+        0x49, // dec ecx
+        0x75, 0xf0, // jnz to the first instruction
+        0xf4, // hlt
+    ]);
+
+    let mut machine = test_machine();
+    machine.set_mode(GswMode::Gsw586);
+    machine.write_physical_u32(PAGE_DIRECTORY, PAGE_TABLE | MAPPED);
+    machine.write_physical_u32(PAGE_DIRECTORY + (linear_b >> 22) * 4, PAGE_TABLE_B | MAPPED);
+    machine.write_physical_u32(
+        PAGE_TABLE + ((CODE_LINEAR >> 12) & 0x3ff) * 4,
+        CODE_PHYSICAL | MAPPED,
+    );
+    machine.write_physical_u32(
+        PAGE_TABLE + ((LINEAR_A >> 12) & 0x3ff) * 4,
+        FRAME_A | MAPPED,
+    );
+    machine.write_physical_u32(
+        PAGE_TABLE_B + ((linear_b >> 12) & 0x3ff) * 4,
+        FRAME_B | MAPPED,
+    );
+    machine.write_physical_u32(FRAME_A, VALUE_A);
+    for (offset, byte) in program.iter().copied().enumerate() {
+        machine.write_physical_u8(CODE_PHYSICAL + offset as u32, byte);
+    }
+
+    // Native code runs only with bus tracing off.
+    machine.trace.set_tracing_mode(TracingMode::Off);
+
+    let mut cpu = machine.cpu.clone();
+    cpu.control.cr0 |= 0x8000_0001;
+    cpu.control.cr3 = PAGE_DIRECTORY;
+    cpu.registers
+        .set_segment(SegmentIndex::Cs, SegmentRegister::flat(0x08, 0x9b));
+    for segment in [
+        SegmentIndex::Ds,
+        SegmentIndex::Ss,
+        SegmentIndex::Es,
+        SegmentIndex::Fs,
+        SegmentIndex::Gs,
+    ] {
+        cpu.registers
+            .set_segment(segment, SegmentRegister::flat(0x10, 0x93));
+    }
+    cpu.set_jit_auto_admit(true);
+    let run = |cpu: &mut CpuGsw, machine: &mut Machine, count: u32| {
+        cpu.halted = false;
+        cpu.registers.eip = CODE_LINEAR;
+        cpu.registers.set_ebx(0);
+        cpu.registers.set_ecx(count);
+        cpu.registers.eflags = 0x202;
+        let outcomes = drive_native_fetch_loop(cpu, machine);
+        assert!(outcomes.last().is_some_and(|outcome| outcome.halted));
+    };
+
+    // Warm-up passes: the block is admitted and both pages are walked and published.
+    for _ in 0..4 {
+        run(&mut cpu, &mut machine, 64);
+    }
+    let counters = |cpu: &CpuGsw| {
+        let perf = cpu.perf_counters();
+        (
+            perf.tlb_walks,
+            perf.jit_direct_exit_unavailable_or_kind,
+            perf.jit_direct_entries,
+            perf.jit_direct_insns,
+        )
+    };
+    let before = counters(&cpu);
+    run(&mut cpu, &mut machine, iterations);
+    let after = counters(&cpu);
+    assert!(
+        after.3 - before.3 >= u64::from(iterations),
+        "the measured loop must run in native code: {before:?} {after:?}"
+    );
+    (
+        after.0 - before.0,
+        after.1 - before.1,
+        after.2 - before.2,
+        machine.memory.read_u32(FRAME_B as usize).unwrap(),
+    )
+}
+
+/// The Doom timedemo reads a data page and writes an aperture page 1024 pages above it in one
+/// inner loop. With a TLB of 1024 entries the two pages shared a slot: each access displaced the
+/// other page from the TLB and from the fast map, and each iteration left native code.
+#[cfg(all(
+    feature = "jit",
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+#[test]
+fn a_native_loop_on_two_pages_1024_pages_apart_does_not_leave_native_code() {
+    const ITERATIONS: u32 = 10_000;
+    const CHECKSUM: u32 = 0x0102_0305u32.wrapping_mul(ITERATIONS);
+    const { assert!(TLB_ENTRIES > 1024) };
+
+    let (walks, exits, entries, checksum) = alternating_page_loop(1024, ITERATIONS);
+    assert_eq!(checksum, CHECKSUM);
+    assert_eq!(walks, 0, "the two pages must not share a TLB slot");
+    assert_eq!(exits, 0, "no access may find its page unpublished");
+    // A native run ends at its instruction budget, so the loop takes a few entries, not one.
+    assert!(entries <= 16, "the loop stays in native code: {entries}");
+
+    // The control proves that this test can see a slot conflict: at a distance of one TLB array
+    // the two pages share a slot, and each iteration walks.
+    let (walks, exits, _, checksum) = alternating_page_loop(TLB_ENTRIES as u32, ITERATIONS);
+    assert_eq!(checksum, CHECKSUM);
+    assert!(walks >= u64::from(ITERATIONS), "control walks: {walks}");
+    assert!(exits >= u64::from(ITERATIONS) / 2, "control exits: {exits}");
+}

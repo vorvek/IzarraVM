@@ -11,7 +11,7 @@ use izarravm_core::{
 use super::*;
 use crate::{
     AddressSize, DecodeGroup, DecodedInsn, Msrs, OperandSize, PendingFlags, Prefixes, RepBudget,
-    RepResume, TRACKED_WRITE_PAGES,
+    RepResume, TLB_ENTRIES, TRACKED_WRITE_PAGES,
 };
 
 const ARCH_PAYLOAD_LEN: usize = 217;
@@ -479,7 +479,7 @@ fn execution_payload_has_exact_maximum_golden() {
     // because the entry count is a tuning knob (see TLB_ENTRIES): a bare literal has to be
     // re-goldened on every sweep, while reusing the loop's own arithmetic would be a tautology
     // that could not catch a field width changing. Checks out at every size measured: 64 gives
-    // 820, 256 gives 2932, 1024 gives 11380.
+    // 820, 256 gives 2932, 1024 gives 11380, 4096 gives 45172.
     assert_eq!(expected.len(), 54 + TLB_ENTRIES * 11 + 62);
     assert_eq!(execution_payload(&cpu).unwrap(), expected);
 }

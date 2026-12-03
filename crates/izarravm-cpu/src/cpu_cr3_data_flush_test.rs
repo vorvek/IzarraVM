@@ -506,9 +506,16 @@ mod cr3_census {
         parse_cr3_census_for_test as parse_knob, set_cr3_census_for_test as set_knob,
     };
 
-    /// Linear page 0x403 shares the TLB array slot of page 3 (`& 1023`). Directory B reaches it
-    /// through `ALIAS_TABLE`, which `collide_plant` fills for physical page 3.
+    /// This linear page shares the TLB array slot of page 3, at any `TLB_ENTRIES`. Directory B
+    /// reaches it through `ALIAS_TABLE`, which `collide_plant` fills for physical page 3.
     pub(super) const COLLIDING_LINEAR: u32 = ALIAS_LIN + TLB_DATA;
+    // A literal distance here stops colliding when the TLB is resized, and most rows below then
+    // pass with no collision.
+    const _: () = assert!(
+        COLLIDING_LINEAR != TLB_DATA
+            && crate::paging::Tlb::slot(COLLIDING_LINEAR >> 12)
+                == crate::paging::Tlb::slot(TLB_DATA >> 12)
+    );
 
     /// Also sets the accessed bit in B's first directory entry. Without it, the first walk under B
     /// would store that bit into a directory page the alias walk already marked, and that store
