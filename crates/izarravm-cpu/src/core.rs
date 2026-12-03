@@ -1239,8 +1239,12 @@ impl CpuGsw {
         self.note_code_write_inner(physical, width, false, false)
     }
 
-    /// The page-walk accessed or dirty bit store. It retires like any other store to a page-table
-    /// page. It changes no mapping, so the fast map keeps its entries.
+    /// The page-walk accessed or dirty bit store. It sets bit 5 or bit 6 of an entry that the walk
+    /// has read as present. It changes no frame address and no permission bit, so it does not
+    /// retire the ring when it lands in a page-table page: decode lines, both TLB generations,
+    /// native portals and links, the fetch page, and the fast map all stay live. A processor
+    /// does not flush a TLB entry when it sets these bits. The store still takes the two code
+    /// arms, so a walker store over bytes that are decoded or compiled invalidates them.
     pub(super) fn note_page_walk_write(&mut self, physical: u32, width: u32) -> bool {
         self.note_code_write_inner(physical, width, false, true)
     }
@@ -1296,15 +1300,22 @@ impl CpuGsw {
     /// on the hot path.
     #[inline]
     pub(super) fn code_write_watched(&self, physical: u32, width: u32) -> bool {
+        self.code_bytes_watched(physical, width)
+            || self
+                .decode_cache
+                .range_hits_translation_page(physical, width)
+    }
+
+    /// The two code terms of `code_write_watched`, without the translation-page term. This is the
+    /// watch a page-walk accessed or dirty bit store obeys: such a store changes no mapping, so a
+    /// page-table page does not make it a watched write.
+    #[inline]
+    fn code_bytes_watched(&self, physical: u32, width: u32) -> bool {
         #[cfg(feature = "jit")]
         if self.jit_direct.range_hits_compiled_code(physical, width) {
             return true;
         }
-        if self.decode_cache.range_hits_code(physical, width) {
-            return true;
-        }
-        self.decode_cache
-            .range_hits_translation_page(physical, width)
+        self.decode_cache.range_hits_code(physical, width)
     }
 
     /// The invalidation body of a code write, entered from the guest's own COMMITTED data stores.
@@ -1417,8 +1428,21 @@ impl CpuGsw {
         // `jit`-gated with the field it reads (`lib.rs:2414-2415`). Without the backend there are
         // no native blocks, so no call-out window can be open and this branch is dead, but it
         // was not gated, and `cargo check --no-default-features` did not compile because of it.
+        //
+        // A page-walk bit store asks only the two code terms. It retires nothing when it lands in
+        // a page-table page (see the translation arm below), so it has nothing to defer there,
+        // and a record would make R5 refuse the resume for a store that touches no code. A
+        // walker store that does hit code is recorded and replayed as a value-less guest store:
+        // the record carries no page-walk flag, so its replay also takes the translation arm
+        // when the page is a watched page-table page. That is conservative.
         #[cfg(feature = "jit")]
-        if self.deferred_code_writes.is_open() && self.code_write_watched(physical, width) {
+        if self.deferred_code_writes.is_open()
+            && if page_walk_bits {
+                self.code_bytes_watched(physical, width)
+            } else {
+                self.code_write_watched(physical, width)
+            }
+        {
             self.record_deferred_code_write(physical, width, lanes);
             return true;
         }
@@ -1487,9 +1511,16 @@ impl CpuGsw {
         // T2, D2): this arm renumbers ring slots exactly like every other wholesale cause,
         // and the TLB's per-slot generations must retire with it or a stale generation would
         // survive under the wrong directory.
-        if self
-            .decode_cache
-            .range_hits_translation_page(physical, width)
+        //
+        // A page-walk accessed or dirty bit store does not take this arm. "An edit to the
+        // structures a translation depended on" means a change to a bit that a translation
+        // reads, and no translation reads bit 5 or bit 6. The one cached copy of either bit is
+        // the TLB entry's `dirty` flag, and a stale `false` there only sends a later write to the
+        // walk, which finds the bit set and stores nothing.
+        if !page_walk_bits
+            && self
+                .decode_cache
+                .range_hits_translation_page(physical, width)
         {
             invalidated = true;
             action.wholesale = true;
@@ -1502,16 +1533,13 @@ impl CpuGsw {
             self.jit_direct.invalidate_translation();
             self.fetch_page.invalidate();
             // The TLB retire above leaves the fast map entries behind. Drop both tables so no
-            // entry outlives the translation it was built from. A walker store only sets the
-            // accessed or dirty bit, so it keeps the entries.
+            // entry outlives the translation it was built from.
             #[cfg(all(
                 feature = "jit",
                 target_arch = "x86_64",
                 any(target_os = "windows", target_os = "linux")
             ))]
-            if !page_walk_bits {
-                self.record_fast_map_wipe_extent();
-            }
+            self.record_fast_map_wipe_extent();
         }
         if self.decode_cache.range_hits_code(physical, width) {
             invalidated = true;

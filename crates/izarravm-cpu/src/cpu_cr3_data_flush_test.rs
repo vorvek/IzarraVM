@@ -54,17 +54,10 @@ fn data_flush_fixture() -> (CpuGsw, TestBus) {
 }
 
 /// Touch BOTH `WRITER`'s linear page (0) and `TLB_DATA`'s (3) together, in one call, before
-/// anything else in a fixture that will call `write_cr3`. This is NOT merely about which of the
-/// two is walked first: marking is PAGE-granular over the WHOLE shared table (`0x9000`), so
-/// the SECOND distinct page ever walked through it retires the ring no matter which one goes
-/// first (the first walk's own accessed-bit store always lands before that walk's own mark; the
-/// second walk's store always lands after the first walk's mark). One retire is therefore
-/// unavoidable the first time two different pages sharing this table are both touched, and this
-/// helper is where it happens: called before ANY `write_cr3`, the ring is not yet seeded, so a
-/// mid-call retire disrupts nothing. Calling `write_cr3` BEFORE this helper, instead of after,
-/// is the mistake this file's tests must avoid: `cpu_cr3_flush_test.rs`'s own doc comment on
-/// `pte_edit_with_a_tlb_warm_target_still_retires` explains the same mechanism from the
-/// decode-line side.
+/// anything else in a fixture that will call `write_cr3`. Both walks store an accessed bit into
+/// the shared table (`0x9000`). A walker store does not retire the ring, so the order of the two
+/// walks does not matter. The rows keep this helper ahead of `write_cr3` so that every entry
+/// they examine is filled under the directory the fixture starts with.
 fn warm_writer_and_tlb_data(cpu: &mut CpuGsw, bus: &mut TestBus) {
     cpu.read_memory_u8(bus, SegmentIndex::Ds, WRITER, BusAccessKind::DataRead)
         .expect("priming the WRITER page must not fault");
@@ -649,8 +642,7 @@ mod cr3_census {
 // `IZARRAVM_FAST_MAP_TWO_TABLES` gives each ring slot its own fast map table. A `MOV CR3` that
 // changes the live slot swaps the tables, so a context that comes back finds its mappings in
 // place. Every row names the knob states it runs under. The fixture pre-sets the accessed and
-// dirty bits it does not test, so no page walk stores into a marked table page and retires the
-// ring behind the row's back.
+// dirty bits it does not test, so a row takes no walk for a bit it did not ask for.
 //
 // The suite runs with debug assertions, so every `MOV CR3` in the two-table mode also runs the
 // oracle `debug_verify_live_fast_map` and the checks of the live ring slot and of the R15 slots.
@@ -943,7 +935,7 @@ mod partition_and_two_tables {
     fn context_loop(partition: bool, two_tables: bool) -> (CpuGsw, TestBus, Vec<u8>, u64) {
         let (mut cpu, mut bus) = fixture(partition, two_tables);
         // The loop retires the ring once, at round 5. The clean page starts dirty so that its
-        // first store does not retire it a second time.
+        // first store takes no walk for the dirty bit.
         bus.memory[0x9000 + 6 * 4] |= 0x40;
         let mut seen = Vec::new();
         warm_a(&mut cpu, &mut bus);
@@ -952,9 +944,18 @@ mod partition_and_two_tables {
             seen.push(read(&mut cpu, &mut bus, COLLIDING_LINEAR));
             seen.push(read(&mut cpu, &mut bus, ALIAS_LIN + 0x10));
             if round == 5 {
-                // A store to a page the alias table maps clean: it sets a dirty bit in a table
-                // page the walk marked, which retires the ring.
+                // A store to a page the alias table maps clean: the walk sets a dirty bit in
+                // a table page the walk marked. That store keeps the ring.
                 write(&mut cpu, &mut bus, COLLIDING_LINEAR + 0x20, 0x77);
+                // A guest store into a marked table page: it sets an available bit of an entry
+                // that no row reads, and it retires the ring.
+                let retires = cpu.perf_counters().translation_page_writes;
+                write(&mut cpu, &mut bus, 0x9000 + 14 * 4 + 1, 0xe2);
+                assert_eq!(
+                    cpu.perf_counters().translation_page_writes,
+                    retires + 1,
+                    "the loop must retire the ring once"
+                );
             }
             write_cr3(&mut cpu, &mut bus, PAGE_DIRECTORY);
             seen.push(read(&mut cpu, &mut bus, READ_PAGE));

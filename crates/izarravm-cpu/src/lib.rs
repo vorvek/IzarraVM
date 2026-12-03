@@ -962,13 +962,14 @@ pub struct PerfCounters {
     /// hit on `code_bytes`/a compiled block's span. Counted at `code_write_watched`'s new
     /// disjunct; every event here forces a wholesale retire (R5).
     pub translation_page_writes: u64,
-    /// CR3 code-cache gate: page-walk PDE/PTE accessed-bit stores through `write_page_walk_entry`
-    /// that hit `translation_pages` and so retired the ring, counted separately from D stores
-    /// (advisory 12) because A bits settle after one pass over a working set while D stores recur
-    /// on every clean-page-then-write transition.
+    /// Page-walk PDE/PTE accessed-bit stores through `write_page_walk_entry`. Each walker store
+    /// is counted, in a page-table page or not. A walker store does not retire the ring (see
+    /// `note_page_walk_write`), so this counter does not move with `translation_page_writes`.
+    /// Counted separately from D stores (advisory 12) because A bits settle after one pass over
+    /// a working set while D stores recur on every clean-page-then-write transition.
     pub translation_a_stores: u64,
-    /// CR3 code-cache gate: page-walk PTE dirty-bit stores through `write_page_walk_entry` that
-    /// hit `translation_pages` and so retired the ring. See `translation_a_stores`.
+    /// Page-walk PTE dirty-bit stores through `write_page_walk_entry`. See
+    /// `translation_a_stores`.
     pub translation_d_stores: u64,
     /// CR3 code-cache gate: `translation_pages`' current residency (pages marked right now), read
     /// off `DecodeCache::translation_pages_marked` every time a mark or a clear changes it, so

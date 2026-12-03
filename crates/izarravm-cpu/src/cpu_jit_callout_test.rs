@@ -745,7 +745,9 @@ const SPLIT_BITMAP_PAGE: u32 = 3;
 /// hand would let the fixture pass against a phase P that read the wrong linear.
 ///
 /// A THROWAWAY pass runs first (CR3 data-side design T2, review D2, plus
-/// advisory 12's A/D settling argument). `entry`'s page, the io_base page and (for the split-TSS
+/// advisory 12's A/D settling argument). The rest of this paragraph describes the time when a
+/// walker accessed-bit store retired the ring. It no longer does (`note_page_walk_write`), and
+/// the pass is kept so that the measured pass takes no walk-triggered store. `entry`'s page, the io_base page and (for the split-TSS
 /// lanes) the bitmap page all share ONE page table. The FIRST of the three ever walked marks
 /// that table; each DIFFERENT page walked after it then stores ITS OWN accessed bit into an
 /// ALREADY-marked table, which retires the whole ring (both TLB generations) on EVERY one of
