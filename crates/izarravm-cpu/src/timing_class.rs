@@ -720,6 +720,7 @@ const _: () = {
     assert!(entry(TimingClass::Sti) == crate::STI_CORE_CLOCKS);
     assert!(entry(TimingClass::MovSregReg) == crate::MOV_SREG_CORE_CLOCKS);
     assert!(entry(TimingClass::PopSs) == crate::POP_SS_CORE_CLOCKS);
+    assert!(entry(TimingClass::PopSeg) == crate::POP_SEG_CORE_CLOCKS);
     assert!(entry(TimingClass::StringElem) == crate::STRING_CORE_CLOCKS);
     assert!(entry(TimingClass::PushFlags) == crate::PUSHF_CORE_CLOCKS);
     assert!(entry(TimingClass::PopFlags) == crate::POPF_CORE_CLOCKS);

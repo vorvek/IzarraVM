@@ -1149,16 +1149,17 @@ fn interpret_one_fold_is_unmoved_by_the_string_rows() {
 /// names the new count explicitly, so a variant added without an `ALL` entry fails here as well as
 /// there.
 ///
-/// 21 rather than 16 as of N2, the `0xCD` slice and the LAR/LSL slice: `Pushf` and `Popf` joined
-/// after the string families, `IntImm8` after them, and `Lar`/`Lsl` after that. The count is a
+/// 22 rather than 16 as of N2, the `0xCD` slice, the LAR/LSL slice, and the POP ES/DS row:
+/// `Pushf` and `Popf` joined after the string families, `IntImm8` after them, `Lar`/`Lsl` after
+/// that, and `PopSeg` last. The count is a
 /// floor for THIS slice's four rows, not a ceiling on the enum: it moves again the next time a
 /// row is added, and this comment moves with it.
 #[test]
 fn the_four_string_rows_are_on_the_allowlist() {
     assert_eq!(
         jit::direct::InterpretOneRow::COUNT,
-        21,
-        "twelve rows, the four string families, N2's two, the 0xCD INT imm8 row, and LAR/LSL"
+        22,
+        "twelve rows, the four string families, N2's two, the 0xCD INT imm8 row, LAR/LSL, and POP ES/DS"
     );
     for (label, row) in ROWS {
         assert_eq!(row.label(), label);

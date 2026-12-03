@@ -7749,6 +7749,23 @@ fn stack_width_kind(
                 },
             }
         }
+        // POP ES and POP DS in 16-bit protected-mode code ride the argument of the two arms
+        // above, on a row of their own (`InterpretOneRow::PopSeg`). The helper runs the
+        // interpreter arm, so the stack width is the interpreter's and the width matrix below is
+        // not consulted, as for `PopSs`.
+        DirectKind::PopSegReal { .. }
+            if cpu.is_protected_mode()
+                && !cpu.is_v86_mode()
+                && !cpu.registers.cs().default_size_32 =>
+        {
+            DirectKind::CallOut {
+                helper: CallOutHelper::InterpretOne {
+                    row: InterpretOneRow::PopSeg,
+                },
+            }
+        }
+        // 32-bit protected-mode code keeps the refusal: the live form is for 16-bit blocks, and
+        // this cell has no census behind it.
         DirectKind::PopSegReal { .. } if cpu.is_protected_mode() && !cpu.is_v86_mode() => {
             return Err(StackWidthDecline::PopSegRealPmode);
         }
@@ -8966,7 +8983,7 @@ fn compile_with_budget(
         let live_after_load = if pm_live_candidate
             && interpret_one_cells
                 .iter()
-                .any(|(_, cell)| cell.row() == InterpretOneRow::MovSreg)
+                .any(|(_, cell)| cell.row().loads_live_pm_segment())
         {
             PM_LIVE_BITS
         } else {
@@ -9183,7 +9200,7 @@ fn compile_with_budget(
                 // a `MovSreg` row inside a V86 block do not count. See the comment on the counter.
                 callout_segment_writes += usize::from(
                     row.may_write_segment()
-                        && row == InterpretOneRow::MovSreg
+                        && row.loads_live_pm_segment()
                         && movsreg_block_keyed_eligible,
                 );
                 // `slots.len()` IS the index this instruction is about to take: the push happens
@@ -9483,7 +9500,7 @@ fn compile_with_budget(
     let callout_mov_sreg_present = movsreg_masks_eligible
         && interpret_one_cells
             .iter()
-            .any(|(_, cell)| cell.row() == InterpretOneRow::MovSreg);
+            .any(|(_, cell)| cell.row().loads_live_pm_segment());
     // The live protected-mode form: this block holds a `MOV Sreg,r/m16` call-out and reads ES,
     // DS, FS, and GS from the CPU state, so the call-out can resume after it loads another
     // descriptor. A block without such a call-out does not take this form.
@@ -9569,7 +9586,7 @@ fn compile_with_budget(
         // `InterpretOneCell::new` built it.
         for (position, (_, cell)) in interpret_one_cells.iter_mut().enumerate() {
             let movsreg_block_keyed_cell =
-                movsreg_masks_eligible && cell.row() == InterpretOneRow::MovSreg;
+                movsreg_masks_eligible && cell.row().loads_live_pm_segment();
             if !movsreg_block_keyed_cell {
                 continue;
             }
@@ -9607,7 +9624,7 @@ fn compile_with_budget(
             interpret_one_cells
                 .iter()
                 .filter(|(_, cell)| {
-                    movsreg_masks_eligible && cell.row() == InterpretOneRow::MovSreg
+                    movsreg_masks_eligible && cell.row().loads_live_pm_segment()
                 })
                 .fold(0u8, |mask, (_, cell)| mask | cell.used_by_others())
                 & !pinned_segments,
@@ -29776,13 +29793,27 @@ pub(crate) enum InterpretOneRow {
     /// rationale; they are two rows rather than one because the census ranks them separately, the
     /// same reason the four string rows are four instead of one.
     Lsl,
+    /// `0x07` POP ES and `0x1F` POP DS at Word, in 16-bit protected-mode code outside V86.
+    ///
+    /// The real-mode emitter (`PopSegReal`) computes `base = selector << 4`, which is not a
+    /// protected-mode load, so `stack_width_kind` rewrites the kind into this call-out there. The
+    /// helper runs the interpreter arm (`pop_segment`): both stack widths, each descriptor check,
+    /// and the restore of ESP after a load that faults are the interpreter's.
+    ///
+    /// The row loads a data segment as `MovSreg` does, and it takes the same masks, the same
+    /// successor bar, and the same live protected-mode form (`loads_live_pm_segment`). It does
+    /// not arm the interrupt shadow; POP SS keeps `PopSs`. It presents four data accesses: the
+    /// stack read, two descriptor dwords, and the accessed-bit store. That is the bound.
+    ///
+    /// Last in the enum, so the census index of each earlier row does not move.
+    PopSeg,
 }
 
 impl InterpretOneRow {
     /// Every row, in discriminant order. The census array is indexed by `as usize`, so this is
     /// what keeps the two in step: a variant added without an entry here fails the length pin in
     /// `interpret_one_row_labels_cover_every_variant`.
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::PopRm,
         Self::MovRmSreg,
         Self::Xchg,
@@ -29804,6 +29835,7 @@ impl InterpretOneRow {
         Self::IntImm8,
         Self::Lar,
         Self::Lsl,
+        Self::PopSeg,
     ];
 
     /// How many rows the census array holds.
@@ -29834,6 +29866,7 @@ impl InterpretOneRow {
             Self::IntImm8 => "0xcd_int_imm8",
             Self::Lar => "0x0f02_lar",
             Self::Lsl => "0x0f03_lsl",
+            Self::PopSeg => "0x07_1f_pop_seg",
         }
     }
 
@@ -29946,7 +29979,7 @@ impl InterpretOneRow {
             // The OTHER consumer is the one that still reads it: the accumulator that bars a
             // block from publishing a static successor, and a block ending in a control transfer
             // has none to publish, so the answer costs nothing there either.
-            Self::MovSreg | Self::MovSsReg | Self::PopSs | Self::IntImm8 => true,
+            Self::MovSreg | Self::MovSsReg | Self::PopSs | Self::IntImm8 | Self::PopSeg => true,
             Self::PopRm
             | Self::MovRmSreg
             | Self::Xchg
@@ -29968,6 +30001,16 @@ impl InterpretOneRow {
             | Self::Lar
             | Self::Lsl => false,
         }
+    }
+
+    /// Whether this row loads ES, DS, FS, or GS through a protected-mode descriptor and can be
+    /// block-keyed: `MOV Sreg,r/m` and `POP ES`/`POP DS`. The compile walk gives a cell of such a
+    /// row the relaxed segment masks, counts it for the successor bar, and lets a 16-bit
+    /// protected-mode block that holds one take the live form
+    /// (`IZARRAVM_LIVE_PM_DATA_SEGMENTS`). One predicate, because those sites must never disagree
+    /// about a row.
+    pub(crate) fn loads_live_pm_segment(self) -> bool {
+        matches!(self, Self::MovSreg | Self::PopSeg)
     }
 
     pub(crate) fn index(self) -> usize {

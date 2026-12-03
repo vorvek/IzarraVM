@@ -6089,6 +6089,10 @@ pub(crate) const MOV_SREG_CORE_CLOCKS: u32 = 7;
 /// folding them would make a future divergence in one silently change the other row's budget term.
 pub(crate) const POP_SS_CORE_CLOCKS: u32 = 7;
 
+/// What POP ES and POP DS charge (execute.rs `0x07` and `0x1f`). The same number as
+/// `POP_SS_CORE_CLOCKS`, and a constant of its own because it is a separate interpreter arm.
+pub(crate) const POP_SEG_CORE_CLOCKS: u32 = 7;
+
 /// What an UNPREFIXED string primitive charges (execute.rs `execute_string_decoded`): `0xA4`/`0xA5`
 /// MOVS, `0xA6`/`0xA7` CMPS, `0xAA`/`0xAB` STOS, `0xAC`/`0xAD` LODS and `0xAE`/`0xAF` SCAS.
 ///
@@ -6224,6 +6228,7 @@ const fn larger(a: u32, b: u32) -> u32 {
 /// | 0xFB STI | execute.rs `0xfb` | `STI_CORE_CLOCKS` |
 /// | 0x8E /2 MOV SS,r/m | execute.rs `0x8e` | `MOV_SREG_CORE_CLOCKS` |
 /// | 0x17 POP SS | execute.rs `0x17` | `POP_SS_CORE_CLOCKS` |
+/// | 0x07 POP ES, 0x1F POP DS | execute.rs `0x07`, `0x1f` | `POP_SEG_CORE_CLOCKS` |
 /// | 0xA4/0xA5 MOVS | execute.rs `execute_string_decoded` | `STRING_CORE_CLOCKS` |
 /// | 0xA6/0xA7 CMPS, 0xAE/0xAF SCAS | execute.rs `execute_string_decoded` | `STRING_CORE_CLOCKS` |
 /// | 0xAA/0xAB STOS | execute.rs `execute_string_decoded` | `STRING_CORE_CLOCKS` |
@@ -6265,7 +6270,12 @@ pub(crate) const INTERPRET_ONE_MAX_CORE_CLOCKS: u32 = larger(
                         larger(POP_SS_CORE_CLOCKS, STRING_CORE_CLOCKS),
                         // N2's two rows, same reasoning: 3 and 4 are both under 7 today, and both
                         // are folded in rather than left out.
-                        larger(PUSHF_CORE_CLOCKS, POPF_CORE_CLOCKS),
+                        larger(
+                            larger(PUSHF_CORE_CLOCKS, POPF_CORE_CLOCKS),
+                            // POP ES and POP DS: 7, the value of the POP SS term, so the fold
+                            // does not move.
+                            POP_SEG_CORE_CLOCKS,
+                        ),
                     ),
                 ),
             ),
@@ -6293,6 +6303,7 @@ pub(crate) const INTERPRET_ONE_MAX_CORE_CLOCKS: u32 = larger(
 /// | 0x8E memory, PROTECTED mode | operand read + two descriptor dwords + accessed-bit write-back = 4 |
 /// | 0x8E /2 memory, PROTECTED mode | the same four |
 /// | 0x17 POP SS, PROTECTED mode | stack read + two descriptor dwords + accessed-bit write-back = 4 |
+/// | 0x07 POP ES, 0x1F POP DS, PROTECTED mode | the same four |
 /// | 0xA4/0xA5 MOVS | source read + destination store = 2 |
 /// | 0xA6/0xA7 CMPS | two reads = 2 |
 /// | 0xAA/0xAB STOS | one store = 1 |

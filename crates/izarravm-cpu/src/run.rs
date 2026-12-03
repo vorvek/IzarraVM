@@ -119,6 +119,7 @@ pub(crate) const INTERPRET_ONE_CLASSES: &[TimingClass] = &[
     TimingClass::MovSregReg,
     TimingClass::Sti,
     TimingClass::PopSs,
+    TimingClass::PopSeg,
     TimingClass::StringElem,
     TimingClass::PushFlags,
     TimingClass::PopFlags,

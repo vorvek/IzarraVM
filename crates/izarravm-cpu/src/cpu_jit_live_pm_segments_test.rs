@@ -1108,6 +1108,266 @@ fn a_cpl3_block_takes_the_form_too() {
 }
 
 // ---------------------------------------------------------------------------
+// 7b. POP ES and POP DS (`InterpretOneRow::PopSeg`).
+//
+// In 16-bit protected-mode code a POP ES or POP DS is a call-out of its own row. It takes the
+// masks, the successor bar, and the live form of `MOV Sreg`. Each row pushes DX and pops it into
+// the segment, so the selector under test is the one in DX.
+// ---------------------------------------------------------------------------
+
+/// `push dx; pop Sreg`. ES and DS only.
+fn push_pop(prog: Prog, seg: Seg) -> Prog {
+    let pop = match seg {
+        Seg::Es => 0x07,
+        Seg::Ds => 0x1f,
+        Seg::Fs | Seg::Gs => unreachable!("the row holds POP ES and POP DS"),
+    };
+    prog.op(&[0x52]).op(&[pop])
+}
+
+fn pop_seg_counts(ran: &Ran) -> crate::InterpretOneRowCounts {
+    row_counts(&ran.legs.native, "0x07_1f_pop_seg")
+}
+
+fn assert_pop_resumed(ran: &Ran, label: &str) {
+    let counts = pop_seg_counts(ran);
+    assert_eq!(ran.legs.exit_reason, None, "{label}: the block must finish");
+    assert_eq!(
+        ran.legs.native_insns,
+        u64::from(ran.compiled_insns),
+        "{label}: every slot must run natively"
+    );
+    assert_eq!(counts.executed, 1, "{label}: call-outs executed");
+    assert_eq!(counts.resync, 0, "{label}: resyncs");
+    assert_eq!(counts.demoted, 0, "{label}: demotions");
+}
+
+/// The anti-vacuity gate: the pop is a call-out slot in the block, on its own census row, and the
+/// `MOV Sreg` row does not count it.
+#[test]
+fn a_pop_of_the_same_selector_resumes_on_both_arms() {
+    for seg in [Seg::Es, Seg::Ds] {
+        for on in [false, true] {
+            let case = Case::new(push_pop(Prog::new(), seg).short_probe(seg), SEL_DATA, 1)
+                .offsets(0x1920, 0x1a80);
+            let ran = run_case(&case, on, true);
+            assert_pop_resumed(&ran, seg.name());
+            assert_eq!(mov_sreg_counts(&ran).executed, 0);
+            assert!(
+                ran.no_successors,
+                "{}: a block with a segment pop publishes no successor",
+                seg.name()
+            );
+        }
+    }
+}
+
+/// A pop of another selector: the OFF arm resyncs because a later slot pins the segment, the ON
+/// arm resumes and the later slots address through the new base.
+#[test]
+fn a_pop_of_a_new_selector_resyncs_when_off_and_resumes_when_on() {
+    for seg in [Seg::Es, Seg::Ds] {
+        let case = || Case::new(push_pop(Prog::new(), seg).short_probe(seg), SEL_B, 1);
+        let off = run_case(&case(), false, true);
+        let off_counts = pop_seg_counts(&off);
+        assert_eq!(
+            off.legs.exit_reason,
+            Some(jit::direct::SideExitReason::CallOutResync as u32),
+            "{}: OFF must resync",
+            seg.name()
+        );
+        assert_eq!(off_counts.resync, 1);
+        assert_eq!(off_counts.resync_reasons[reason_index("segment")], 1);
+        assert_ne!(off.used & segment_bit_of(seg), 0, "OFF pins the segment");
+        assert!(off.no_successors);
+
+        let on = run_case(&case(), true, true);
+        assert_pop_resumed(&on, seg.name());
+        assert_eq!(
+            on.used & segment_bit_of(seg),
+            0,
+            "{}: ON reads the segment live",
+            seg.name()
+        );
+        assert!(on.no_successors);
+        assert_eq!(
+            on.legs.native.registers.ebp(),
+            u32::from_le_bytes([0x1a20usize, 0x1a21, 0x1a22, 0x1a23].map(pattern_byte)),
+            "the dword load must read through the new base"
+        );
+        assert_eq!(live_pm_exits(&on), 0);
+    }
+}
+
+/// A pop with no later slot that uses the segment resumes under both arms: no other slot pins
+/// the record, so R2 has nothing to compare.
+#[test]
+fn a_pop_that_no_later_slot_depends_on_resumes_on_both_arms() {
+    for on in [false, true] {
+        let case = Case::new(
+            push_pop(Prog::new(), Seg::Es).short_probe(Seg::Ds),
+            SEL_B,
+            1,
+        )
+        .offsets(0x1920, 0x1a80);
+        let ran = run_case(&case, on, true);
+        assert_pop_resumed(&ran, if on { "ON" } else { "OFF" });
+        assert_eq!(
+            ran.legs.native.registers.segment(SegmentIndex::Es).selector,
+            SEL_B
+        );
+    }
+}
+
+#[test]
+fn a_pop_then_an_access_past_the_new_limit_faults_like_the_interpreter() {
+    for on in [false, true] {
+        let case = Case::new(
+            push_pop(Prog::new(), Seg::Ds).short_probe(Seg::Ds),
+            SEL_SHORT,
+            1,
+        );
+        let ran = run_case(&case, on, true);
+        if on {
+            assert_eq!(segment_limit_exits(&ran), 1);
+            assert_eq!(pop_seg_counts(&ran).resync, 0);
+        }
+    }
+}
+
+#[test]
+fn a_pop_of_a_null_selector_then_an_access_faults_through_the_side_exit() {
+    for seg in [Seg::Es, Seg::Ds] {
+        for on in [false, true] {
+            let case = Case::new(push_pop(Prog::new(), seg).short_probe(seg), 0, 1);
+            let ran = run_case(&case, on, true);
+            if on {
+                assert_eq!(live_pm_exits(&ran), 1, "{}", seg.name());
+                assert_eq!(
+                    ran.legs.exit_reason,
+                    Some(jit::direct::SideExitReason::LivePmAccess as u32)
+                );
+                assert_eq!(pop_seg_counts(&ran).resync, 0);
+            }
+        }
+    }
+}
+
+/// The descriptor load faults after the stack read. The helper restores ESP and the fault leaves
+/// through the call-out, with the state of the interpreter.
+#[test]
+fn a_pop_of_a_not_present_descriptor_raises_np_and_restores_the_stack_pointer() {
+    for on in [false, true] {
+        let case = Case::new(
+            push_pop(Prog::new(), Seg::Es).short_probe(Seg::Es),
+            SEL_NOT_PRESENT_DATA,
+            1,
+        );
+        let ran = run_case(&case, on, true);
+        let counts = pop_seg_counts(&ran);
+        assert_eq!(counts.resync_fault, 1);
+        assert_eq!(counts.resync_reasons[reason_index("fault")], 1);
+        assert_eq!(counts.demoted, 0);
+        assert_eq!(
+            ran.legs.exit_reason,
+            Some(jit::direct::SideExitReason::CallOutResyncFault as u32)
+        );
+    }
+}
+
+/// The accessed-bit store of the load goes through the watched write path. Over watched code it is
+/// a deferred write and the call-out does not resume.
+///
+/// The selector is put on the stack by the fixture and not by a push in the block: the watch mark
+/// drops the write mapping of the stack page, so a native push would leave the block first.
+#[test]
+fn a_pop_that_writes_a_watched_descriptor_page_resyncs_on_the_deferred_write() {
+    fn watch_the_descriptor(cpu: &mut CpuGsw, bus: &mut TestBus) {
+        cpu.mark_block_code_for_test(GDT_BASE + u32::from(SEL_NOT_ACCESSED), 8);
+        bus.memory[STACK_TOP as usize..STACK_TOP as usize + 2]
+            .copy_from_slice(&SEL_NOT_ACCESSED.to_le_bytes());
+    }
+    for on in [false, true] {
+        let case = Case::new(
+            Prog::new().op(&[0x1f]).byte_load(Seg::Ds),
+            SEL_NOT_ACCESSED,
+            1,
+        )
+        .perturbed(watch_the_descriptor);
+        let ran = run_case(&case, on, true);
+        let counts = pop_seg_counts(&ran);
+        assert_eq!(counts.executed, 1);
+        assert_eq!(counts.resync, 1);
+        if on {
+            assert_eq!(
+                counts.resync_reasons[reason_index("deferred_code_writes")],
+                1,
+                "the live form leaves only the deferred write to refuse"
+            );
+        }
+    }
+}
+
+/// A word pop on a 32-bit stack. The helper runs the interpreter arm, so the stack width is the
+/// interpreter's. This is also the first row of the live form with SS.B = 1.
+#[test]
+fn a_word_pop_on_a_32_bit_stack_matches_the_interpreter() {
+    fn stack32(cpu: &mut CpuGsw, _: &mut TestBus) {
+        let mut ss = cpu.registers.segment(SegmentIndex::Ss);
+        ss.default_size_32 = true;
+        cpu.registers.set_segment(SegmentIndex::Ss, ss);
+    }
+    for seg in [Seg::Es, Seg::Ds] {
+        for (on, selector) in [(false, SEL_DATA), (true, SEL_DATA), (true, SEL_B)] {
+            let case = Case::new(push_pop(Prog::new(), seg).short_probe(seg), selector, 1)
+                .offsets(0x1920, 0x1a80)
+                .perturbed(stack32);
+            let case = if selector == SEL_B {
+                Case::new(push_pop(Prog::new(), seg).short_probe(seg), selector, 1)
+                    .perturbed(stack32)
+            } else {
+                case
+            };
+            let ran = run_case(&case, on, true);
+            assert_pop_resumed(&ran, seg.name());
+        }
+    }
+}
+
+/// With the entry descriptor of DS unusable, a block whose first use of DS comes after the pop
+/// compiles in the live form: the pop loads a usable descriptor before any access.
+#[test]
+fn a_pop_makes_an_unusable_entry_segment_usable_in_the_live_form() {
+    fn null_ds(cpu: &mut CpuGsw, _: &mut TestBus) {
+        let mut ds = cpu.registers.segment(SegmentIndex::Ds);
+        ds.selector = 0;
+        ds.access = 0;
+        cpu.registers.set_segment(SegmentIndex::Ds, ds);
+    }
+    let case = Case::new(
+        push_pop(Prog::new(), Seg::Ds).short_probe(Seg::Ds),
+        SEL_B,
+        1,
+    )
+    .perturbed(null_ds);
+    let ran = run_case(&case, true, true);
+    assert_pop_resumed(&ran, "null entry DS");
+}
+
+/// The dword form (`66 1F`) has no classify arm. It stays a hard boundary: the block ends before
+/// it and holds no call-out.
+#[test]
+fn a_dword_pop_ds_stays_a_boundary() {
+    for on in [false, true] {
+        let case = Case::new(Prog::new().probe(Seg::Ds).op(&[0x66, 0x1f]), SEL_DATA, 0)
+            .offsets(0x1920, 0x1a80);
+        let compilation = compile_under(&case, on);
+        assert_eq!(compilation.span.instructions, 6, "the probe alone");
+        assert_eq!(compilation.callout_interpret_one_slots, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 8. The knob.
 // ---------------------------------------------------------------------------
 
