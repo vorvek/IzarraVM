@@ -4213,7 +4213,18 @@ struct RepExecution {
 /// anchors move with this constant and have to be RE-PINNED on both fixtures whenever it changes,
 /// exactly as they were for the 2048 -> 4096 step and again for 32768 -> 65536. That is the
 /// "timing approx" half of the campaign contract, not a correctness change.
-const DECODE_CACHE_LINES: usize = 65536;
+///
+/// THE STEP TO 131072 (2026-12-03). The sweeps above had no row with a large hot code footprint.
+/// With the index on the low bits of the linear byte address, such a row keeps evicting lines,
+/// and each eviction hides compiled blocks. Median wall of three interleaved legs against 65536:
+/// Tomb Raider (software) -42.6%, Grand Prix 2 -15.0%, Duke Nukem 3D (short demo) -13.1%. Hidden
+/// portals on the Duke row fall from 71 K to 27 K for each guest second. 262144 gives -42.7%,
+/// -25.5%, and -15.0% on the same rows. The smaller size was taken because two paths visit every
+/// slot (`BlockCache::reset_storage` and `sweep_decline_memos`) and because each CPU construction
+/// writes all the tables: 96 bytes for each slot with `DecodePack` and the dependency list of the
+/// JIT, which is 12 MiB at this size. A size above 262144 needs `reset_storage` to visit only
+/// the slots of live blocks first.
+const DECODE_CACHE_LINES: usize = 131_072;
 
 /// Sweep knob: `IZARRAVM_DECODE_CACHE_LINES=<power of two>` overrides the decode-cache size at
 /// construction. Decode replacement changes cold-fetch timing, so performance comparisons must
@@ -5396,7 +5407,7 @@ impl DecodeCache {
     /// Zero every memo byte. The 6-bit era stamp wraps 63 -> 1, and this is what stops it aliasing
     /// back onto a stamp a long-dormant pack still carries (design §1.5). A sweep can never be
     /// WRONG: clearing a memo only means the full chain runs, which is the reference behaviour,
-    /// so its only cost is 65,536 byte stores, ~349 times over a duke3d-586 run.
+    /// so its only cost is one byte store for each decode line, ~349 times over a duke3d-586 run.
     #[cfg(feature = "jit")]
     fn sweep_decline_memos(&mut self) {
         for pack in self.packs.iter_mut() {
