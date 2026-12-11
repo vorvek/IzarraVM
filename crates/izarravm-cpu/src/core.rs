@@ -1623,6 +1623,7 @@ impl CpuGsw {
             self.sync_smc_heat();
             let newly_hot = self.jit_direct.smc_heat.bump(physical, width, epoch);
             action.newly_hot = newly_hot;
+            action.heat_charged = true;
             self.perf.smc_heat_chunks_hot += u64::from(newly_hot);
         }
         #[cfg(not(feature = "jit"))]
