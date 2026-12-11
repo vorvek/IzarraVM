@@ -11,7 +11,7 @@ path	class	origin	license	sha256
 .bench/corpus/games/1830-railroads-robber-barons.json	test-fixture	IzarraVM project	GPL-3.0-only	2184fda0c6d159702afccff6588a369e8bd1177708df0f410db1852592b704cb
 .bench/corpus/games/21-for-1-to-4.json	test-fixture	IzarraVM project	GPL-3.0-only	3a976e95b3be8c1ca605bdac7f893594dd3458d0b1c3d6d67f972922798eb0b6
 .bench/corpus/games/k-cheiw.json	test-fixture	IzarraVM project	GPL-3.0-only	52e64204119120c1bd292660b65b74461efdee515597872ff741a48c7c64ac06
-Cargo.lock	generated-metadata	Cargo package resolver	GPL-3.0-only	a366cbdf0bc4e7fb8148eff03c09ce0f5d57e2179acbf8df566151c17d701dba
+Cargo.lock	generated-metadata	Cargo package resolver	GPL-3.0-only	e5db6f92c6bec7b4d0fca96f3043099cf27d87bf5fb0568bcb99d605b2761e75
 LICENSE	license-text	Free Software Foundation GPL version 3 text	GPL-3.0-only	3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986
 NOTICE	attribution-text	IzarraVM project	GPL-3.0-only	501e3323b8e0fb63789e557fac27148e2628e3dca5ec2bce21f2531918d94fa0
 about.hbs	attribution-text	IzarraVM project	GPL-3.0-only	0b6907d78be52d9a9a4640437a446a87428fe2cb939e785aeac2dd9262a4e4dd

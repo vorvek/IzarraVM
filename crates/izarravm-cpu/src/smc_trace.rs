@@ -85,6 +85,41 @@ pub(crate) struct SmcTraceAction {
     /// 16-byte chunks that crossed the SMC heat threshold on this write. Each one demotes its
     /// chunk to the interpreter for the rest of the heat epoch.
     pub(crate) newly_hot: u32,
+    /// The write was charged to the SMC heat map (a kill that no lane absorbed). False when the
+    /// build has no JIT, because there is no heat map then.
+    pub(crate) heat_charged: bool,
+}
+
+/// The heat threshold the shadow maps apply. It must equal `SMC_HEAT_THRESHOLD`; the constant is
+/// repeated here because the heat module is compiled only with the JIT.
+const SHADOW_HEAT_THRESHOLD: u8 = 4;
+/// The heat epoch shift the shadow maps apply. It must equal `SMC_HEAT_EPOCH_SHIFT`.
+const SHADOW_HEAT_EPOCH_SHIFT: u32 = 20;
+
+/// A copy of the heat map rule, keyed by global 16-byte chunk, for counterfactual counts.
+#[derive(Debug, Default)]
+struct ShadowHeat {
+    chunks: HashMap<u32, (u32, u8)>,
+    newly_hot: u64,
+}
+
+impl ShadowHeat {
+    fn bump(&mut self, physical: u32, width: u32, epoch: u32) {
+        if width == 0 {
+            return;
+        }
+        let first = physical >> 4;
+        let last = physical.wrapping_add(width - 1) >> 4;
+        for chunk in first..=last {
+            let slot = self.chunks.entry(chunk).or_insert((0, 0));
+            let before = if slot.0 == epoch { slot.1 } else { 0 };
+            let after = before.saturating_add(1);
+            *slot = (epoch, after);
+            if before < SHADOW_HEAT_THRESHOLD && after >= SHADOW_HEAT_THRESHOLD {
+                self.newly_hot += 1;
+            }
+        }
+    }
 }
 
 /// The pre-write facts a traced write needs, gathered before the invalidation mutates anything.
@@ -197,6 +232,19 @@ pub(crate) struct SmcTrace {
     /// compared against (0.0026% of joined block kills against un-laned disp's 1.409%). A row
     /// that could only see the new arms could not make that comparison.
     disp_store_rows: HashMap<u32, DispStoreRow>,
+    /// Writes charged to the real heat map.
+    heat_charged_events: u64,
+    /// Heat-charged writes that patch exactly the 4-byte offset of an `A2`/`A3` store. These are
+    /// the writes a moffs lane could absorb.
+    moffs_exact_events: u64,
+    /// Receives every heat-charged write. Its crossings must equal the real `newly_hot` total,
+    /// except across a cache reset, which clears the real map only. This is the control.
+    shadow_all: ShadowHeat,
+    /// Receives every heat-charged write except the `moffs_exact_events` population.
+    shadow_without_moffs: ShadowHeat,
+    /// Prefix state of the `moffs_exact_events` population. Key bits: 0 operand size, 1 address
+    /// size, 2 LOCK, 3 REP, 4-7 segment override index or 0xF for none.
+    moffs_prefix_events: HashMap<u8, u64>,
 }
 
 /// One `disp_store` census row: a (opcode, modrm reg) cell of the `disp` class.
@@ -311,6 +359,35 @@ impl SmcTrace {
             row.narrow_kills += u64::from(action.narrow_kills);
             row.newly_hot += u64::from(action.newly_hot);
         }
+        if action.heat_charged {
+            let epoch = (pre.instructions >> SHADOW_HEAT_EPOCH_SHIFT) as u32;
+            self.heat_charged_events += 1;
+            self.shadow_all.bump(physical, width, epoch);
+            let moffs_exact = class == SmcFieldClass::DisplacementOnly
+                && width == 4
+                && pre.covering.is_some_and(|(_, insn)| {
+                    matches!(insn.opcode, 0xa2 | 0xa3)
+                        && insn.disp_len == 4
+                        && field_offset == u32::from(insn.len) - 4
+                });
+            if moffs_exact {
+                self.moffs_exact_events += 1;
+                if let Some((_, insn)) = pre.covering {
+                    let prefixes = insn.prefixes;
+                    let key = u8::from(prefixes.operand_size_override)
+                        | (u8::from(prefixes.address_size_override) << 1)
+                        | (u8::from(prefixes.lock) << 2)
+                        | (u8::from(prefixes.rep.is_some()) << 3)
+                        | (prefixes
+                            .segment_override
+                            .map_or(0xf, |segment| segment as u8)
+                            << 4);
+                    *self.moffs_prefix_events.entry(key).or_insert(0) += 1;
+                }
+            } else {
+                self.shadow_without_moffs.bump(physical, width, epoch);
+            }
+        }
         self.class_blocks_killed[index] += u64::from(action.blocks_killed);
         self.class_narrow_kills[index] += u64::from(action.narrow_kills);
         self.class_wholesale[index] += u64::from(action.wholesale);
@@ -380,6 +457,36 @@ impl SmcTrace {
                 self.class_narrow_kills[index],
                 self.class_wholesale[index],
                 self.class_newly_hot[index],
+            ));
+        }
+        lines.push(format!(
+            "smc_shadow_heat heat_charged={} moffs_exact={} real_newly_hot={} shadow_all={} \
+             shadow_without_moffs={}",
+            self.heat_charged_events,
+            self.moffs_exact_events,
+            self.class_newly_hot.iter().sum::<u64>(),
+            self.shadow_all.newly_hot,
+            self.shadow_without_moffs.newly_hot,
+        ));
+        let mut moffs_prefixes: Vec<(u8, u64)> = self
+            .moffs_prefix_events
+            .iter()
+            .map(|(key, events)| (*key, *events))
+            .collect();
+        moffs_prefixes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (key, events) in moffs_prefixes {
+            lines.push(format!(
+                "smc_moffs_prefix segment={} operand_size={} address_size={} lock={} rep={} \
+                 events={events}",
+                if key >> 4 == 0xf {
+                    "none".to_string()
+                } else {
+                    (key >> 4).to_string()
+                },
+                key & 1,
+                (key >> 1) & 1,
+                (key >> 2) & 1,
+                (key >> 3) & 1,
             ));
         }
         let mut shapes: Vec<(u64, u64)> = self.shape_events.iter().map(|(k, v)| (*k, *v)).collect();

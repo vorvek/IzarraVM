@@ -129,6 +129,7 @@ fn repeated_patches_aggregate_hits_values_and_intervals() {
         narrow_kills: 2,
         wholesale: false,
         newly_hot: 0,
+        heat_charged: false,
     };
     let mut insn = add_ebp_imm32();
     for (index, instructions) in [1_000u64, 1_400, 2_600].into_iter().enumerate() {
@@ -212,6 +213,7 @@ fn disp_store_rows_attribute_crossings_per_opcode() {
         narrow_kills: 2,
         wholesale: false,
         newly_hot: 3,
+        heat_charged: false,
     };
     // Two `0x89` writes and one `0x8B`, all displacement-field patches, plus one `0x81`
     // immediate patch that must appear in NO `disp_store` row.
@@ -279,6 +281,7 @@ fn inadmissible_disp_shapes_do_not_share_a_cell_with_the_admitted_one() {
         narrow_kills: 0,
         wholesale: false,
         newly_hot: 3,
+        heat_charged: false,
     };
     // The admitted shape.
     trace.record(
@@ -372,4 +375,56 @@ fn a_disabled_trace_slot_is_transparent_to_cpu_equality_and_clone() {
     assert_eq!(enabled, disabled);
     assert!(enabled.clone().0.is_none(), "a clone starts disabled");
     assert!(format!("{disabled:?}").contains("enabled: false"));
+}
+
+/// The counterfactual map leaves out exact patches of an `A2` offset and nothing else. The
+/// control map takes every heat-charged write, so the two differ only by that population.
+#[test]
+fn the_shadow_heat_map_excludes_only_exact_moffs_store_patches() {
+    let mut trace = SmcTrace::default();
+    let charged = SmcTraceAction {
+        narrow_kills: 1,
+        heat_charged: true,
+        ..SmcTraceAction::default()
+    };
+    // `ES: MOV [moffs32], AL` at 0x2000: prefix, opcode, then the offset at +2.
+    let mut moffs = mov_disp32(0xa2);
+    moffs.modrm = None;
+    moffs.prefixes.segment_override = Some(crate::SegmentIndex::Es);
+    for _ in 0..4 {
+        trace.record(
+            0x2002,
+            4,
+            SmcTracePre::new(Some((0x2000, moffs)), 100),
+            charged,
+        );
+    }
+    // A two-byte patch of the same offset is not the lane shape, so both maps take it.
+    for _ in 0..4 {
+        trace.record(
+            0x2042,
+            2,
+            SmcTracePre::new(Some((0x2040, moffs)), 100),
+            charged,
+        );
+    }
+    // An uncharged write reaches neither map.
+    trace.record(
+        0x2082,
+        4,
+        SmcTracePre::new(Some((0x2080, moffs)), 100),
+        SmcTraceAction::default(),
+    );
+    let lines = trace.report_lines();
+    assert!(
+        lines.iter().any(|line| line
+            == "smc_shadow_heat heat_charged=8 moffs_exact=4 real_newly_hot=0 shadow_all=2 \
+                shadow_without_moffs=1"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line
+            == "smc_moffs_prefix segment=0 operand_size=0 address_size=0 lock=0 rep=0 events=4"),
+        "{lines:?}"
+    );
 }
